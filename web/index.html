@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sky Editor</title>
+  <meta name="color-scheme" content="dark">
+  <link rel="stylesheet" href="style.css">
+  <link rel="modulepreload" href="pkg/sky_editor.js">
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-mark" viewBox="0 0 16 16"><path d="M8 1.5 9.6 6.4 14.5 8 9.6 9.6 8 14.5 6.4 9.6 1.5 8 6.4 6.4Z" fill="currentColor"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 12 12"><path d="M4.5 2.5 8 6l-3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-down" viewBox="0 0 12 12"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 16 16"><path d="M1.75 4.25c0-.83.67-1.5 1.5-1.5h3l1.5 1.5h5c.83 0 1.5.67 1.5 1.5v6c0 .83-.67 1.5-1.5 1.5h-9.5c-.83 0-1.5-.67-1.5-1.5Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 16 16"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.3"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 16 16"><path d="M2.5 2.5l11 11M6.6 4.2A6 6 0 0 1 8 3.5c4 0 6.5 4.5 6.5 4.5a11 11 0 0 1-1.8 2.3M4.3 5.4A11 11 0 0 0 1.5 8S4 12.5 8 12.5a6 6 0 0 0 2.4-.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></symbol>
+  </svg>
+
+  <!-- 1. Import -->
+  <section id="screen-import" class="flow" hidden>
+    <div class="flow-col">
+      <div class="brand"><svg aria-hidden="true"><use href="#i-mark"/></svg>Sky Editor</div>
+      <h1 class="title">选择光遇的 assets 目录</h1>
+      <p class="lede">编辑器只读取这个目录，不会写入任何文件。</p>
+
+      <div class="steps" aria-label="找到目录的步骤">
+        <span class="pill">Steam 库</span><svg class="chev" aria-hidden="true"><use href="#i-chev"/></svg>
+        <span class="pill">右键 光遇</span><svg class="chev" aria-hidden="true"><use href="#i-chev"/></svg>
+        <span class="pill">管理</span><svg class="chev" aria-hidden="true"><use href="#i-chev"/></svg>
+        <span class="pill">浏览本地文件</span><svg class="chev" aria-hidden="true"><use href="#i-chev"/></svg>
+        <span class="pill target"><svg width="14" height="14" aria-hidden="true"><use href="#i-folder"/></svg>data\assets</span>
+      </div>
+
+      <div id="import-error" class="notice" role="alert" hidden>
+        <strong id="import-error-title"></strong>
+        <span id="import-error-body"></span>
+        <span id="import-error-detail" class="detail"></span>
+      </div>
+
+      <div class="actions">
+        <button id="btn-resume" class="btn primary large" hidden>继续使用上次的目录</button>
+        <button id="btn-pick" class="btn primary large">选择 assets 目录</button>
+      </div>
+
+      <div class="hints">
+        <span class="caption">常见位置（仅供参考，Steam 库可以在任意盘）</span>
+        <span class="mono path">C:\Program Files (x86)\Steam\steamapps\common\Sky Children of the Light\data\assets</span>
+        <span class="mono path">&lt;任意盘&gt;:\SteamLibrary\steamapps\common\Sky Children of the Light\data\assets</span>
+      </div>
+      <input id="dir-input" type="file" webkitdirectory multiple hidden>
+    </div>
+  </section>
+
+  <!-- 2. Indexing -->
+  <section id="screen-progress" class="flow" hidden>
+    <div class="flow-col" role="status" aria-live="polite">
+      <div class="brand"><svg aria-hidden="true"><use href="#i-mark"/></svg>Sky Editor</div>
+      <h1 class="title" id="progress-title">正在读取目录</h1>
+      <div class="count" id="progress-count">已索引 0 个文件</div>
+      <div class="progress-track indeterminate" id="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+      <span class="caption" id="progress-sub">首次打开需要扫描整个目录，之后会直接使用缓存。</span>
+    </div>
+  </section>
+
+  <!-- 3. Map list -->
+  <section id="screen-maps" class="maps" hidden>
+    <div class="maps-head">
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <div class="brand"><svg aria-hidden="true"><use href="#i-mark"/></svg>Sky Editor</div>
+        <h1 class="title">选择地图</h1>
+        <span class="caption" id="maps-summary"></span>
+      </div>
+      <input id="maps-search" class="input" type="search" placeholder="搜索地图" aria-label="搜索地图">
+    </div>
+    <div class="maps-body" id="maps-body"></div>
+  </section>
+
+  <!-- 4. Editor -->
+  <section id="screen-editor" class="editor" hidden>
+    <header class="topbar">
+      <div class="brand"><svg aria-hidden="true"><use href="#i-mark"/></svg>Sky Editor</div>
+      <div class="map-title"><span id="map-switch-name">—</span><span class="caption" id="map-switch-region"></span></div>
+      <div class="spacer"></div>
+      <span class="caption">地形</span>
+      <div class="segmented" role="group" aria-label="地形显示">
+        <button data-tview="0" aria-pressed="true">着色</button>
+        <button data-tview="1" aria-pressed="false">烘焙光</button>
+        <button data-tview="2" aria-pressed="false">材质色</button>
+      </div>
+      <button id="btn-change-dir" class="btn quiet">更换目录</button>
+    </header>
+
+    <aside class="panel left" aria-label="图层与地图">
+      <div class="section">
+        <div class="section-head"><span class="section-title">图层</span></div>
+        <div id="layers"></div>
+      </div>
+      <div class="section grow">
+        <div class="section-head"><span class="section-title">地图</span><span class="caption" id="side-maps-count"></span></div>
+        <input id="side-maps-search" class="input" type="search" placeholder="搜索地图" aria-label="搜索地图">
+        <div class="maplist" id="side-maps" role="listbox" aria-label="切换地图"></div>
+      </div>
+    </aside>
+
+    <main class="viewport" id="viewport">
+      <canvas id="canvas" tabindex="0" aria-label="3D 视口。WASD 移动，按住右键转动镜头，滚轮推拉，左键选择。"></canvas>
+      <div class="badge" id="render-badge" title="官方 .spv 着色器接入前，视口使用编辑器自己的预览着色（贴图 × 烘焙光）。这不是游戏画面。"><span class="dot"></span><span id="render-badge-text">预览着色 · 非官方画面</span></div>
+      <div class="hint" id="viewport-hint"><span class="kbd">W A S D</span>移动<span class="kbd">Q E</span>升降<span class="kbd">右键拖动</span>转向<span class="kbd">滚轮</span>推拉<span class="kbd">F</span>聚焦</div>
+      <div class="overlay-msg" id="viewport-msg" hidden>
+        <span id="viewport-msg-text">正在加载</span>
+        <div class="progress-track indeterminate"><div class="progress-fill"></div></div>
+      </div>
+    </main>
+
+    <aside class="panel right" aria-label="属性">
+      <div class="section"><div class="section-head"><span class="section-title">属性</span></div></div>
+      <div class="inspector" id="inspector"><div class="empty">在视口中点击一个物体查看它的属性。</div></div>
+    </aside>
+
+    <footer class="statusbar">
+      <span class="msg" id="status-msg"></span>
+      <span class="stat" id="stat-load"></span>
+      <span class="stat" id="stat-fps"></span>
+      <span class="stat" id="stat-draws"></span>
+      <span class="stat" id="stat-tris"></span>
+      <span class="stat" id="stat-mem"></span>
+    </footer>
+  </section>
+
+  <div id="popover-root"></div>
+
+  <script type="module" src="boot.js"></script>
+</body>
+</html>

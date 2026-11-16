@@ -1,0 +1,10 @@
+[package]
+name = "sky-desktop"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+rfd = "0.18.0"
+tao = "0.37.2"
+winreg = "0.56.0"
+wry = "0.57.2"

@@ -1,0 +1,33 @@
+[package]
+name = "sky-editor"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sky-core.workspace = true
+sky-formats.workspace = true
+sky-spirv.workspace = true
+sky-assets.workspace = true
+sky-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = [
+  "Window","Document","Element","HtmlElement","HtmlCanvasElement","HtmlInputElement","HtmlButtonElement","Node","NodeList","Text","DomTokenList","CssStyleDeclaration","DocumentFragment",
+  "Event","EventTarget","MouseEvent","WheelEvent","KeyboardEvent","PointerEvent","FocusEvent","CustomEvent","CustomEventInit","AddEventListenerOptions",
+  "Worker","WorkerOptions","WorkerType","MessageEvent","DedicatedWorkerGlobalScope","ErrorEvent",
+  "File","FileList","Blob","FileSystemHandle","FileSystemHandleKind","FileSystemDirectoryHandle","FileSystemFileHandle","FileSystemGetFileOptions","FileSystemGetDirectoryOptions","FileSystemCreateWritableOptions","FileSystemWritableFileStream","StorageManager","Navigator","WorkerNavigator",
+  "IdbFactory","IdbDatabase","IdbOpenDbRequest","IdbRequest","IdbTransaction","IdbTransactionMode","IdbObjectStore","IdbVersionChangeEvent",
+  "Performance","Response","Request","RequestInit","Headers","Location","Url","UrlSearchParams","ResizeObserver","ResizeObserverEntry","DomRect","MediaQueryList",
+  "WebGl2RenderingContext","WebGlContextAttributes","console","DomStringList","Storage"
+] }
+futures = "0.3.34"

@@ -1,0 +1,12 @@
+[package]
+name = "sky-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sky-core.workspace = true
+sky-formats.workspace = true
+sky-spirv.workspace = true
+sky-assets.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

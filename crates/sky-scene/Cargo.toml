@@ -1,0 +1,9 @@
+[package]
+name = "sky-scene"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sky-core.workspace = true
+serde.workspace = true
+glam.workspace = true

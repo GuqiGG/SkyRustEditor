@@ -1,0 +1,7 @@
+# Build output (regenerable)
+/target
+/web/pkg
+/dist
+*.log
+# Reference materials, not project source (large, third-party)
+/Sky Tools

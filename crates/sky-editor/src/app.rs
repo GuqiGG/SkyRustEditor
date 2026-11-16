@@ -1,0 +1,1306 @@
+//! Application controller: screens, directory selection, indexing, map list,
+//! level loading and switching, map panel, inspector and layers.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+use futures::StreamExt;
+use glam::{Mat4, Vec3};
+use js_sys::{Object, Reflect};
+use sky_assets::{AssetIndex, LevelEntry};
+use sky_formats::level::ParamValue;
+use sky_render::payload::ObjectRow;
+use sky_render::official::{self, Environment, GlProgram, OfficialTerrain, UboData};
+use sky_render::preview::{Layer, LevelGpu, PreviewRenderer, LAYERS};
+use sky_render::target::SceneTarget;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::{FileSystemDirectoryHandle, HtmlElement, KeyboardEvent, MouseEvent, WebGl2RenderingContext as GL};
+
+use crate::dom::*;
+use crate::pool::Pool;
+use crate::protocol::*;
+use crate::viewport::CameraCtl;
+use crate::{persist, viewport};
+
+pub const ROW_H: f64 = 26.0;
+
+#[derive(Default)]
+pub struct LoadState {
+    pub meshes_total: usize,
+    pub meshes_done: usize,
+    pub tex_total: usize,
+    pub tex_done: usize,
+    pub failures: Vec<String>,
+    pub started: f64,
+    pub finished: Option<f64>,
+}
+
+pub struct App {
+    pub pool: Rc<Pool>,
+    pub source: Option<JsValue>,
+    pub index: Option<AssetIndex>,
+    pub gl: GL,
+    pub renderer: PreviewRenderer,
+    pub level: Option<LevelGpu>,
+    pub level_entry: Option<LevelEntry>,
+    pub rows: Vec<ObjectRow>,
+    /// object index → mesh instance index
+    pub instance_of_object: HashMap<u32, u32>,
+    pub generation: u32,
+    pub cam: CameraCtl,
+    pub selected_object: Option<u32>,
+    pub load: LoadState,
+    pub layer_counts: [usize; 7],
+    pub ui_open_groups: bool,
+    pub ui_open_events: bool,
+    // Official shader path.
+    pub target: SceneTarget,
+    pub sem: serde_json::Value,
+    pub programs: HashMap<String, GlProgram>,
+    pub program_errors: Vec<String>,
+    pub official_terrain: Option<OfficialTerrain>,
+    pub official_sky: Option<sky_render::sky::OfficialSky>,
+    pub official_clouds: Option<sky_render::clouds::OfficialClouds>,
+    pub official_tonemap: Option<sky_render::tonemap::OfficialTonemap>,
+    pub env: Option<Environment>,
+    pub frame_ubo: Option<UboData>,
+    pub terrain_textures: HashMap<String, web_sys::WebGlTexture>,
+    pub black: web_sys::WebGlTexture,
+    /// 1x1 white texel. The official tonemap's `u_lensLUT` is an identity
+    /// lookup table — sampling white leaves the uv untouched — and the engine
+    /// ships no LUT image, so this stands in for it.
+    pub white: web_sys::WebGlTexture,
+    pub cube: web_sys::WebGlTexture,
+    pub payload: Option<Rc<sky_render::payload::LevelPayload>>,
+    pub started_at: f64,
+}
+
+thread_local! {
+    pub static APP: RefCell<Option<Rc<RefCell<App>>>> = const { RefCell::new(None) };
+}
+
+pub fn app() -> Rc<RefCell<App>> {
+    APP.with(|a| a.borrow().clone()).expect("app not started")
+}
+
+fn screen(name: &str) {
+    for s in ["screen-import", "screen-progress", "screen-maps", "screen-editor"] {
+        show(s, s == name);
+    }
+}
+
+pub fn start() -> Result<(), String> {
+    let workers = (dom::window().navigator().hardware_concurrency() as usize).saturating_sub(1).clamp(1, 6);
+    let pool = Pool::new(workers)?;
+    let canvas: web_sys::HtmlCanvasElement = by_id("canvas").unchecked_into();
+    let gl = sky_render::gl::context(&canvas)?;
+    let renderer = PreviewRenderer::new(&gl)?;
+    let target = SceneTarget::new(&gl)?;
+    let black = official::solid_texture(&gl, [0, 0, 0, 0]);
+    let white = official::solid_texture(&gl, [255, 255, 255, 255]);
+    let cube = official::solid_cube(&gl, [128, 128, 128, 255]);
+    log(&format!("Sky Editor: {workers} workers, GPU {:?}, caps {:?}", renderer.caps.renderer, renderer.caps));
+    let app = Rc::new(RefCell::new(App {
+        pool,
+        source: None,
+        index: None,
+        gl,
+        renderer,
+        level: None,
+        level_entry: None,
+        rows: vec![],
+        instance_of_object: HashMap::new(),
+        generation: 0,
+        cam: CameraCtl::default(),
+        selected_object: None,
+        load: LoadState::default(),
+        layer_counts: [0; 7],
+        ui_open_groups: false,
+        ui_open_events: false,
+        target,
+        sem: official::semantics(),
+        programs: HashMap::new(),
+        program_errors: vec![],
+        official_terrain: None,
+        official_sky: None,
+        official_clouds: None,
+        official_tonemap: None,
+        env: None,
+        frame_ubo: None,
+        terrain_textures: HashMap::new(),
+        black,
+        white,
+        cube,
+        payload: None,
+        started_at: now_ms(),
+    }));
+    APP.with(|a| *a.borrow_mut() = Some(app));
+
+    wire_import();
+    wire_editor();
+    viewport::wire(&canvas);
+    viewport::start_loop();
+
+    // Dev-only source: the local dev server serves a game directory at /__assets/.
+    let search = dom::window().location().search().unwrap_or_default();
+    if search.contains("dev=1") {
+        let src = Object::new();
+        let _ = Reflect::set(&src, &"kind".into(), &"http".into());
+        let _ = Reflect::set(&src, &"base".into(), &"/__assets/".into());
+        spawn_local(use_source(src.into()));
+        return Ok(());
+    }
+
+    screen("screen-import");
+    spawn_local(async {
+        if let Some(h) = persist::load_handle().await {
+            show("btn-resume", true);
+            by_id("btn-pick").set_class_name("btn large");
+            by_id("btn-pick").set_text_content(Some("选择其他目录"));
+            let name = h.name();
+            by_id("btn-resume").set_text_content(Some(&format!("继续使用上次的目录（{name}）")));
+        }
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------- import
+
+fn show_import_error(title: &str, body: &str, detail: &str) {
+    screen("screen-import");
+    show("import-error", true);
+    set_text("import-error-title", title);
+    set_text("import-error-body", body);
+    set_text("import-error-detail", detail);
+}
+
+fn wire_import() {
+    on(&by_id("btn-pick"), "click", |_: MouseEvent| pick_directory());
+    on(&by_id("btn-resume"), "click", |_: MouseEvent| {
+        spawn_local(async {
+            let Some(h) = persist::load_handle().await else { return };
+            let state = persist::query_permission(&h).await;
+            let state = if state == "granted" { state } else { persist::request_permission(&h).await };
+            if state != "granted" {
+                show_import_error("没有获得读取权限", "浏览器需要你的确认才能读取这个目录。再点一次并选择“允许”，或选择其他目录。", "");
+                return;
+            }
+            use_source(handle_source(&h)).await;
+        });
+    });
+    on(&by_id("dir-input"), "change", |_: web_sys::Event| {
+        let input = input("dir-input");
+        let Some(files) = input.files() else { return };
+        if files.length() == 0 {
+            return;
+        }
+        let arr = js_sys::Array::new();
+        for i in 0..files.length() {
+            if let Some(f) = files.get(i) {
+                arr.push(&f);
+            }
+        }
+        let src = Object::new();
+        let _ = Reflect::set(&src, &"kind".into(), &"files".into());
+        let _ = Reflect::set(&src, &"files".into(), &arr);
+        input.set_value("");
+        spawn_local(use_source(src.into()));
+    });
+}
+
+fn handle_source(h: &FileSystemDirectoryHandle) -> JsValue {
+    let src = Object::new();
+    let _ = Reflect::set(&src, &"kind".into(), &"handle".into());
+    let _ = Reflect::set(&src, &"handle".into(), h);
+    src.into()
+}
+
+fn pick_directory() {
+    let w = dom::window();
+    let picker = Reflect::get(&w, &"showDirectoryPicker".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+    let Some(picker) = picker else {
+        // Fallback for browsers without the File System Access API.
+        input("dir-input").click();
+        return;
+    };
+    let opts = Object::new();
+    let _ = Reflect::set(&opts, &"id".into(), &"sky-assets".into());
+    let _ = Reflect::set(&opts, &"mode".into(), &"read".into());
+    let promise = match picker.call1(&w, &opts) {
+        Ok(p) => js_sys::Promise::from(p),
+        Err(_) => {
+            input("dir-input").click();
+            return;
+        }
+    };
+    spawn_local(async move {
+        match JsFuture::from(promise).await {
+            Ok(h) => {
+                let h: FileSystemDirectoryHandle = h.unchecked_into();
+                let _ = persist::save_handle(&h).await;
+                use_source(handle_source(&h)).await;
+            }
+            Err(e) => {
+                // AbortError = user closed the picker; stay quietly on the import screen.
+                let name = Reflect::get(&e, &"name".into()).ok().and_then(|n| n.as_string()).unwrap_or_default();
+                if name != "AbortError" {
+                    show_import_error("无法打开目录", "浏览器拒绝了访问。请重试，或换用 Chrome / Edge。", &format!("{e:?}"));
+                }
+            }
+        }
+    });
+}
+
+async fn use_source(src: JsValue) {
+    show("import-error", false);
+    screen("screen-progress");
+    set_text("progress-title", "正在读取目录");
+    set_text("progress-count", "已索引 0 个文件");
+    by_id("progress-track").set_class_name("progress-track indeterminate");
+    let pool = app().borrow().pool.clone();
+    if let Err(e) = pool.set_source(&src).await {
+        show_import_error("无法读取目录", &e.message, e.path.as_deref().unwrap_or(""));
+        return;
+    }
+    let t0 = now_ms();
+    let progress: Box<dyn Fn(Stage, u32, u32)> = Box::new(|stage, done, _total| {
+        match stage {
+            Stage::Listing => set_text("progress-count", &format!("已索引 {} 个文件", fmt_int(done as u64))),
+            Stage::Indexing => {
+                set_text("progress-title", "正在整理索引");
+                set_text("progress-count", &format!("已索引 {} 个文件", fmt_int(done as u64)));
+            }
+            Stage::Parsing => {}
+        }
+    });
+    let resp = pool.request_on(0, RequestBody::BuildIndex, None, Some(progress)).await;
+    match resp {
+        ResponseBody::Index { index, root } => {
+            // Tell every worker where the assets root is.
+            let _ = Reflect::set(&src, &"root".into(), &root.clone().into());
+            if let Err(e) = pool.set_source(&src).await {
+                show_import_error("无法读取目录", &e.message, "");
+                return;
+            }
+            let (vs, fs, cs) = index.shader_stage_count();
+            log(&format!(
+                "index: {} files in {:.0} ms, root {root:?}, fingerprint {}, {} levels, shaders {vs}/{fs}/{cs}",
+                index.file_count,
+                now_ms() - t0,
+                index.fingerprint,
+                index.levels.len()
+            ));
+            {
+                let a = app();
+                let mut a = a.borrow_mut();
+                a.source = Some(src);
+                a.index = Some(*index);
+            }
+            // `?level=<Name>` opens a map directly (deep link / testing).
+            let wanted = web_sys::UrlSearchParams::new_with_str(&dom::window().location().search().unwrap_or_default()).ok().and_then(|p| p.get("level"));
+            let entry = wanted.and_then(|w| app().borrow().index.as_ref().and_then(|i| i.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&w)).cloned()));
+            match entry {
+                Some(e) => open_level(e),
+                None => show_map_list(),
+            }
+        }
+        ResponseBody::Failed(e) => {
+            let title = match e.kind {
+                sky_core::error::ErrorKind::NotFound => "这个目录不对",
+                _ => "读取目录时出错",
+            };
+            show_import_error(title, &e.message, e.path.as_deref().unwrap_or(""));
+        }
+        other => show_import_error("读取目录时出错", "工作线程返回了意外的结果。", &format!("{other:?}")),
+    }
+}
+
+// ---------------------------------------------------------------- map list
+
+fn region_label(r: &str) -> String {
+    match r.to_ascii_lowercase().as_str() {
+        "initial" => "通用".into(),
+        "dawn" => "晨岛 · Dawn".into(),
+        "prairie" => "云野 · Prairie".into(),
+        "rain" => "雨林 · Rain".into(),
+        "sunset" => "霞谷 · Sunset".into(),
+        "dusk" => "暮土 · Dusk".into(),
+        "night" => "禁阁 · Night".into(),
+        "storm" => "暴风眼 · Storm".into(),
+        other => other.to_string(),
+    }
+}
+
+fn grouped_levels(filter: &str) -> Vec<(String, Vec<LevelEntry>)> {
+    let a = app();
+    let a = a.borrow();
+    let Some(idx) = &a.index else { return vec![] };
+    let f = filter.trim().to_ascii_lowercase();
+    let mut groups: Vec<(String, Vec<LevelEntry>)> = Vec::new();
+    for l in &idx.levels {
+        if !f.is_empty() && !l.name.to_ascii_lowercase().contains(&f) && !region_label(&l.region).to_ascii_lowercase().contains(&f) {
+            continue;
+        }
+        match groups.iter_mut().find(|g| g.0 == l.region) {
+            Some(g) => g.1.push(l.clone()),
+            None => groups.push((l.region.clone(), vec![l.clone()])),
+        }
+    }
+    let order = ["initial", "dawn", "prairie", "rain", "sunset", "dusk", "night", "storm"];
+    groups.sort_by_key(|g| order.iter().position(|o| o.eq_ignore_ascii_case(&g.0)).unwrap_or(99));
+    groups
+}
+
+fn show_map_list() {
+    screen("screen-maps");
+    {
+        let a = app();
+        let a = a.borrow();
+        if let Some(idx) = &a.index {
+            set_text("maps-summary", &format!("{} 张地图 · {} 个文件 · {}", idx.levels.len(), fmt_int(idx.file_count as u64), fmt_bytes(idx.total_bytes)));
+        }
+    }
+    render_map_list("");
+    let search = input("maps-search");
+    search.set_value("");
+    let _ = search.focus();
+}
+
+fn render_map_list(filter: &str) {
+    let body = by_id("maps-body");
+    clear(&body);
+    let current = app().borrow().level_entry.as_ref().map(|l| l.dir.clone());
+    for (region, levels) in grouped_levels(filter) {
+        let sec = el("section", "region");
+        sec.append_child(&el_text("div", "region-name", &region_label(&region))).unwrap();
+        let grid = el("div", "map-grid");
+        for l in levels {
+            let b = el("button", if current.as_deref() == Some(l.dir.as_str()) { "map-item current" } else { "map-item" });
+            b.append_child(&el_text("span", "", &l.name)).unwrap();
+            b.append_child(&el_text("span", "meta", &fmt_bytes(l.bytes))).unwrap();
+            let entry = l.clone();
+            on(&b, "click", move |_: MouseEvent| open_level(entry.clone()));
+            grid.append_child(&b).unwrap();
+        }
+        sec.append_child(&grid).unwrap();
+        body.append_child(&sec).unwrap();
+    }
+    if body.child_element_count() == 0 {
+        body.append_child(&el_text("div", "caption", "没有匹配的地图。")).unwrap();
+    }
+}
+
+// ---------------------------------------------------------------- level loading
+
+pub fn open_level(entry: LevelEntry) {
+    screen("screen-editor");
+    set_text("map-switch-name", &entry.name);
+    set_text("map-switch-region", &region_label(&entry.region));
+    local_set("sky.lastLevel", &entry.dir);
+    let generation = {
+        let a = app();
+        let mut a = a.borrow_mut();
+        a.generation += 1;
+        if let Some(old) = a.level.take() {
+            let gl = a.gl.clone();
+            a.renderer.free_level(&gl, old);
+        }
+        if let Some(t) = a.official_terrain.take() {
+            let gl = a.gl.clone();
+            t.free(&gl);
+        }
+        if let Some(s) = a.official_sky.take() {
+            let gl = a.gl.clone();
+            s.free(&gl);
+        }
+        if let Some(c) = a.official_clouds.take() {
+            let gl = a.gl.clone();
+            c.free(&gl);
+        }
+        if let Some(t) = a.official_tonemap.take() {
+            let gl = a.gl.clone();
+            t.free(&gl);
+        }
+        let old_tex: Vec<_> = a.terrain_textures.drain().map(|(_, t)| t).collect();
+        for t in old_tex {
+            a.gl.delete_texture(Some(&t));
+        }
+        a.payload = None;
+        a.env = None;
+        a.level_entry = Some(entry.clone());
+        a.rows.clear();
+        a.instance_of_object.clear();
+        a.selected_object = None;
+        a.load = LoadState { started: now_ms(), ..Default::default() };
+        a.generation
+    };
+    show("viewport-msg", true);
+    set_text("viewport-msg-text", &format!("正在加载 {}", entry.name));
+    set_status(&format!("正在解析 {} …", entry.name), false);
+    render_inspector();
+    render_side_maps();
+    spawn_local(async move { load_level(entry, generation).await });
+}
+
+fn set_status(msg: &str, error: bool) {
+    set_status_kind(msg, if error { "msg error" } else { "msg" });
+}
+
+fn set_status_kind(msg: &str, class: &str) {
+    let s = by_id("status-msg");
+    s.set_text_content(Some(msg));
+    s.set_class_name(class);
+}
+
+fn still_current(generation: u32) -> bool {
+    app().borrow().generation == generation
+}
+
+async fn load_level(entry: LevelEntry, generation: u32) {
+    let pool = app().borrow().pool.clone();
+    let resp = pool.request(RequestBody::LoadLevel(entry.clone())).await;
+    if !still_current(generation) {
+        return;
+    }
+    let payload = match resp {
+        ResponseBody::Level(p) => p,
+        ResponseBody::Failed(e) => {
+            show("viewport-msg", false);
+            set_status(&format!("无法加载 {}：{}", entry.name, e), true);
+            return;
+        }
+        _ => return,
+    };
+    let (mesh_jobs, tex_jobs) = {
+        let a = app();
+        let mut a = a.borrow_mut();
+        let gl = a.gl.clone();
+        let groups = a.index.as_ref().map(|i| i.shader_group.clone()).unwrap_or_default();
+        let level = a.renderer.build_level(&gl, &payload, &groups);
+        let (fmin, fmax) = framing_bounds(&payload);
+        a.cam.frame_level(fmin, fmax, payload.terrain.vertex_count > 0);
+        // The overview shows the whole level; the first checkpoint is kept in the
+        // payload for a future "go to spawn" action (it often sits inside clouds).
+        let _ = payload.spawn;
+        a.cam.set_scene_extent(level.bounds_min, level.bounds_max);
+        a.instance_of_object = payload.instances.iter().enumerate().map(|(i, inst)| (inst.object, i as u32)).collect();
+        a.rows = payload.objects.clone();
+        let mut counts = [0usize; 7];
+        counts[Layer::Terrain as usize] = payload.terrain.chunks.iter().filter(|c| !c.extra).count();
+        counts[Layer::Clouds as usize] = payload.terrain.chunks.iter().filter(|c| c.extra).count();
+        for b in &level.batches {
+            counts[b.layer as usize] += b.instances.len();
+        }
+        a.layer_counts = counts;
+        let idx = a.index.as_ref().unwrap();
+        let mut failures = payload.warnings.clone();
+        let mut mesh_jobs = Vec::new();
+        for key in level.pending_meshes() {
+            match idx.mesh_path(&key) {
+                Some(path) => mesh_jobs.push((key, path.clone())),
+                None => failures.push(format!("缺少模型 {key}.mesh")),
+            }
+        }
+        let mut tex_jobs = Vec::new();
+        for name in level.wanted_textures() {
+            if let Some(path) = idx.texture_path(&name) {
+                tex_jobs.push((name, path.clone()));
+            }
+        }
+        a.env = Some(Environment::from_payload(&payload));
+        if let Some(env) = &a.env {
+            let amb = env.ambience(a.cam.cam.position);
+            log(&format!(
+                "ambience: sky {:?} occl {:.3} skybox {:?} sample {:.3} (old guess {:?})",
+                amb.average_sky, amb.sky_occlusion, amb.average_skybox, amb.sample, env.average_sky()
+            ));
+        }
+        a.payload = Some(Rc::new((*payload).clone()));
+        a.load.meshes_total = mesh_jobs.len();
+        a.load.tex_total = tex_jobs.len();
+        a.load.failures = failures;
+        a.level = Some(level);
+        log(&format!(
+            "level {}: {} objects, {} instances, {} terrain verts, parsed in {:.0} ms",
+            payload.name,
+            payload.objects.len(),
+            payload.instances.len(),
+            payload.terrain.vertex_count,
+            payload.parse_ms
+        ));
+        (mesh_jobs, tex_jobs)
+    };
+    show("viewport-msg", false);
+    spawn_local(load_official_terrain(generation));
+    render_layers();
+    update_load_status();
+
+    // Stream meshes then textures; each arrival is uploaded immediately.
+    let conc = (pool.len() * 6).max(8);
+    let meshes = futures::stream::iter(mesh_jobs.into_iter().map(|(key, path)| {
+        let pool = pool.clone();
+        async move { (key.clone(), pool.request(RequestBody::LoadMesh { key, path }).await) }
+    }))
+    .buffer_unordered(conc);
+    let textures = futures::stream::iter(tex_jobs.into_iter().map(|(name, path)| {
+        let pool = pool.clone();
+        async move { (name.clone(), pool.request(RequestBody::LoadTexture { name, path }).await) }
+    }))
+    .buffer_unordered(conc);
+    let mut all = futures::stream::select(meshes, textures);
+    while let Some((key, resp)) = all.next().await {
+        if !still_current(generation) {
+            return;
+        }
+        {
+            let a = app();
+            let mut a = a.borrow_mut();
+            let gl = a.gl.clone();
+            let App { renderer, level, load, .. } = &mut *a;
+            let Some(level) = level.as_mut() else { return };
+            match resp {
+                ResponseBody::Mesh(m) => {
+                    renderer.add_mesh(&gl, level, &m);
+                    load.meshes_done += 1;
+                }
+                ResponseBody::Texture(t) => {
+                    if let Err(e) = renderer.add_texture(&gl, level, &t) {
+                        load.failures.push(e);
+                    }
+                    load.tex_done += 1;
+                }
+                ResponseBody::Failed(e) => {
+                    if level.batches.iter().any(|b| b.mesh == key) {
+                        level.mesh_failures.insert(key.clone(), e.message.clone());
+                        load.meshes_done += 1;
+                    } else {
+                        load.tex_done += 1;
+                    }
+                    load.failures.push(format!("{key}: {}", e.message));
+                }
+                _ => {}
+            }
+        }
+        update_load_status();
+    }
+    {
+        let a = app();
+        let mut a = a.borrow_mut();
+        a.load.finished = Some(now_ms());
+    }
+    update_load_status();
+    render_side_maps();
+}
+
+/// Translate + compile the official terrain and sky shaders, load the
+/// engine-bound terrain textures, then switch the terrain and the sky to the
+/// official path.
+async fn load_official_terrain(generation: u32) {
+    let (pool, jobs, tex_jobs) = {
+        let a = app();
+        let a = a.borrow();
+        let (Some(p), Some(idx)) = (&a.payload, &a.index) else { return };
+        let variant = a.sem["shaderVariant"].as_str().unwrap_or("13f").to_string();
+        let mut wanted = if p.terrain.materials.is_empty() {
+            Vec::new()
+        } else {
+            OfficialTerrain::required_shaders(p, &a.sem)
+        };
+        wanted.extend(sky_render::sky::OfficialSky::required_shaders());
+        wanted.extend(sky_render::tonemap::OfficialTonemap::required_shaders());
+        wanted.extend(sky_render::clouds::required_shaders());
+        let mut jobs = Vec::new();
+        for name in wanted {
+            if a.programs.contains_key(&name) {
+                continue;
+            }
+            let Some(v) = idx.shader(&name).and_then(|s| s.variants.iter().find(|v| v.key == variant)) else { continue };
+            if let (Some(vs), Some(fs)) = (&v.vs, &v.fs) {
+                jobs.push(RequestBody::TranslateProgram { name: name.clone(), vs: vs.clone(), fs: fs.clone(), reflection: v.reflection.clone() });
+            }
+        }
+        let tex_jobs: Vec<RequestBody> = official::terrain_texture_images(&a.sem, p)
+            .into_iter()
+            .filter_map(|image| idx.texture_path(&image).map(|path| RequestBody::LoadTexture { name: format!("@{}", image.to_ascii_lowercase()), path: path.clone() }))
+            .collect();
+        (a.pool.clone(), jobs, tex_jobs)
+    };
+    let results = futures::future::join_all(jobs.into_iter().map(|j| pool.request(j))).await;
+    let textures = futures::future::join_all(tex_jobs.into_iter().map(|j| pool.request(j))).await;
+    if !still_current(generation) {
+        return;
+    }
+    let a = app();
+    let mut a = a.borrow_mut();
+    let gl = a.gl.clone();
+    for r in results {
+        match r {
+            ResponseBody::Program { name, program } => match GlProgram::build(&gl, &name, &program) {
+                Ok(p) => {
+                    a.programs.insert(name, p);
+                }
+                Err(e) => a.program_errors.push(e),
+            },
+            ResponseBody::Failed(e) => a.program_errors.push(e.to_string()),
+            _ => {}
+        }
+    }
+    let caps = a.renderer.caps.clone();
+    for t in textures {
+        if let ResponseBody::Texture(t) = t {
+            if let Ok(tex) = sky_render::texture::upload(&gl, &caps, &t) {
+                a.terrain_textures.insert(t.name.trim_start_matches('@').to_string(), tex);
+            }
+        }
+    }
+    let built = {
+        let App { payload, sem, programs, .. } = &*a;
+        payload.as_ref().map(|p| OfficialTerrain::build(&gl, p, sem, programs))
+    };
+    match built {
+        Some(Ok(t)) => {
+            log(&format!("official terrain: {} material draws, programs {:?}", t.material_count(), a.programs.keys().collect::<Vec<_>>()));
+            a.official_terrain = Some(t);
+        }
+        Some(Err(e)) => a.program_errors.push(e),
+        None => {}
+    }
+    // The level's sky: its SkyboxCloud instances with the official program.
+    let sky_plan = {
+        let App { payload, index, .. } = &*a;
+        match (payload.as_ref(), index.as_ref()) {
+            (Some(p), Some(idx)) => {
+                let inst = sky_render::sky::sky_instances(&p.instances);
+                let meshes: Vec<(sky_formats::level::MeshInstance, String, String)> = inst
+                    .into_iter()
+                    .filter_map(|i| idx.mesh_path(&i.resource).map(|path| (i.clone(), i.resource.to_ascii_lowercase(), path.clone())))
+                    .collect();
+                let texs: Vec<(String, String)> = sky_render::sky::sky_textures(&p.instances)
+                    .into_iter()
+                    .filter_map(|n| idx.texture_path(&n).map(|path| (n, path.clone())))
+                    .collect();
+                let vol = idx.volumes.get("cloudfluffy").cloned();
+                Some((meshes, texs, vol))
+            }
+            _ => None,
+        }
+    };
+    drop(a);
+    if let Some((meshes, texs, Some(vol))) = sky_plan.filter(|p| !p.0.is_empty()) {
+        let mesh_res = futures::future::join_all(meshes.iter().map(|(_, key, path)| pool.request(RequestBody::LoadMesh { key: key.clone(), path: path.clone() }))).await;
+        let tex_res = futures::future::join_all(texs.iter().map(|(n, path)| pool.request(RequestBody::LoadTexture { name: n.clone(), path: path.clone() }))).await;
+        let noise = pool.request(RequestBody::BuildCloudNoise { path: vol }).await;
+        if !still_current(generation) {
+            return;
+        }
+        let a2 = app();
+        let mut a = a2.borrow_mut();
+        let gl = a.gl.clone();
+        let caps = a.renderer.caps.clone();
+        let mut items = Vec::new();
+        for ((inst, _, _), r) in meshes.into_iter().zip(mesh_res) {
+            match r {
+                ResponseBody::Mesh(m) => items.push((inst, *m)),
+                ResponseBody::Failed(e) => a.program_errors.push(format!("sky mesh: {e}")),
+                _ => {}
+            }
+        }
+        let mut textures = HashMap::new();
+        for r in tex_res {
+            if let ResponseBody::Texture(t) = r {
+                if let Ok(tex) = sky_render::texture::upload(&gl, &caps, &t) {
+                    textures.insert(t.name.to_ascii_lowercase(), tex);
+                }
+            }
+        }
+        let built = match (noise, a.programs.get(sky_render::sky::SKY_SHADER)) {
+            (ResponseBody::Volume { size, voxels }, Some(prog)) => Some(sky_render::sky::OfficialSky::build(&gl, prog, &items, textures, size, &voxels)),
+            (ResponseBody::Failed(e), _) => Some(Err(format!("CloudNoise3D: {e}"))),
+            _ => None,
+        };
+        match built {
+            Some(Ok(s)) => {
+                log(&format!("official sky: SkyboxCloud × {}", s.item_count()));
+                a.official_sky = Some(s);
+            }
+            Some(Err(e)) => a.program_errors.push(e),
+            None => {}
+        }
+        drop(a);
+    }
+    // Volumetric clouds: the level's baked cloud grid + the runtime CloudNoise3D.
+    let cloud_plan = {
+        let a = app();
+        let a = a.borrow();
+        let baked = a.level_entry.as_ref().and_then(|l| l.baked.clone());
+        let vol = a.index.as_ref().and_then(|i| i.volumes.get("cloudfluffy").cloned());
+        baked.zip(vol)
+    };
+    if let Some((baked, vol)) = cloud_plan {
+        let pool = app().borrow().pool.clone();
+        let (grid, noise) = futures::join!(pool.request(RequestBody::BuildClouds { path: baked }), pool.request(RequestBody::BuildCloudNoise { path: vol }));
+        if !still_current(generation) {
+            return;
+        }
+        let a2 = app();
+        let mut a = a2.borrow_mut();
+        let gl = a.gl.clone();
+        let mat = official::material_entry(&a.sem, sky_render::clouds::CLOUD_MATERIAL)["color"]
+            .as_array()
+            .map(|c| [0, 1, 2].map(|i| c.get(i).and_then(|v| v.as_f64()).unwrap_or(0.45) as f32))
+            .unwrap_or([0.45626; 3]);
+        match (grid, noise) {
+            (ResponseBody::Clouds(Some(t)), ResponseBody::Volume { size, voxels }) => match sky_render::clouds::OfficialClouds::build(&gl, &t, mat, size, &voxels) {
+                Ok(c) => {
+                    log(&format!("official clouds: grid {:?}, dist {:?}, amb {:?}", t.dims, t.dist_size, t.amb_size));
+                    a.official_clouds = Some(c);
+                    // The volumetric clouds replace the flat preview of the baked
+                    // cloud-sea surface; it stays available in the layers panel.
+                    a.renderer.layer_visible[Layer::Clouds as usize] = false;
+                }
+                Err(e) => a.program_errors.push(format!("clouds: {e}")),
+            },
+            (ResponseBody::Clouds(None), _) => log("level has no cloud grid"),
+            (ResponseBody::Failed(e), _) | (_, ResponseBody::Failed(e)) => a.program_errors.push(format!("clouds: {e}")),
+            _ => {}
+        }
+    }
+    let a2 = app();
+    let mut a = a2.borrow_mut();
+    let gl = a.gl.clone();
+    // The official tonemap (`Tonemap_rec709_sRGB`) finishes the frame: it
+    // reads the HDR scene and writes the sRGB LDR texture the canvas shows.
+    let tm = {
+        let App { sem, programs, .. } = &*a;
+        match programs.get(sky_render::tonemap::TONEMAP_SHADER) {
+            Some(prog) => Some(sky_render::tonemap::OfficialTonemap::build(&gl, sem, prog)),
+            None => None,
+        }
+    };
+    match tm {
+        Some(Ok(t)) => {
+            log("official tonemap: Tonemap_rec709_sRGB");
+            a.official_tonemap = Some(t);
+        }
+        Some(Err(e)) => a.program_errors.push(e),
+        None => {}
+    }
+    if !a.program_errors.is_empty() {
+        log(&format!("official shader errors: {:?}", a.program_errors));
+    }
+    drop(a);
+    render_layers();
+    update_load_status();
+}
+
+/// Where to put the camera on load: the terrain if there is one, otherwise the
+/// central 80% of instance positions (skyboxes and distant cloud cards sit far
+/// outside the playable area and would push the camera kilometres away).
+fn framing_bounds(p: &sky_render::payload::LevelPayload) -> (Vec3, Vec3) {
+    if p.terrain.vertex_count > 0 {
+        return (Vec3::from(p.terrain.bounds_min), Vec3::from(p.terrain.bounds_max));
+    }
+    let mut xs: Vec<Vec3> = p.instances.iter().filter(|i| i.render).map(|i| Mat4::from_cols_array(&i.transform).w_axis.truncate()).collect();
+    if xs.is_empty() {
+        return (Vec3::splat(-50.0), Vec3::splat(50.0));
+    }
+    let pick = |xs: &mut Vec<Vec3>, axis: usize| {
+        xs.sort_by(|a, b| a[axis].partial_cmp(&b[axis]).unwrap_or(std::cmp::Ordering::Equal));
+        let lo = xs[xs.len() / 10][axis];
+        let hi = xs[(xs.len() * 9 / 10).min(xs.len() - 1)][axis];
+        (lo, hi)
+    };
+    let (x0, x1) = pick(&mut xs, 0);
+    let (y0, y1) = pick(&mut xs, 1);
+    let (z0, z1) = pick(&mut xs, 2);
+    let lo = Vec3::new(x0, y0, z0) - Vec3::splat(10.0);
+    let hi = Vec3::new(x1, y1, z1) + Vec3::splat(10.0);
+    (lo, hi)
+}
+
+pub fn update_load_status() {
+    let a = app();
+    let a = a.borrow();
+    let l = &a.load;
+    let name = a.level_entry.as_ref().map(|e| e.name.as_str()).unwrap_or("");
+    if l.finished.is_none() {
+        set_status(&format!("正在加载 {name}：模型 {}/{} · 贴图 {}/{}", l.meshes_done, l.meshes_total, l.tex_done, l.tex_total), false);
+    } else {
+        let secs = (l.finished.unwrap() - l.started) / 1000.0;
+        if l.failures.is_empty() {
+            set_status(&format!("{name} 已加载（{secs:.1} 秒）"), false);
+        } else {
+            set_status_kind(&format!("{name} 已加载（{secs:.1} 秒）· {} 项未能加载，悬停查看", l.failures.len()), "msg warn");
+        }
+        by_id("status-msg").set_title(&l.failures.join("\n"));
+    }
+    if let Some(level) = &a.level {
+        set_text("stat-mem", &format!("贴图 {}", fmt_bytes(level.texture_bytes)));
+    }
+    let (text, tip) = if a.official_terrain.is_some() {
+        (
+            "地形：官方着色器 · 模型/天空：预览着色",
+            "地形由官方 .spv 机器转译后渲染；部分引擎参数仍是暂定值（见 data/semantics.json）。模型和天空仍是编辑器预览着色，色调映射尚未接入官方 Tonemap。",
+        )
+    } else {
+        ("预览着色 · 非官方画面", "官方 .spv 着色器接入前，视口使用编辑器自己的预览着色（贴图 × 烘焙光）。这不是游戏画面。")
+    };
+    set_text("render-badge-text", text);
+    by_id("render-badge").set_title(tip);
+}
+
+// ---------------------------------------------------------------- editor chrome
+
+fn wire_editor() {
+    on(&by_id("btn-change-dir"), "click", |_: MouseEvent| screen("screen-import"));
+    on(&by_id("side-maps-search"), "input", |_: web_sys::Event| render_side_maps());
+    on(&by_id("side-maps-search"), "keydown", |e: KeyboardEvent| {
+        if e.key() == "Enter" {
+            if let Some(l) = grouped_levels(&input("side-maps-search").value()).into_iter().flat_map(|g| g.1).next() {
+                open_level(l);
+            }
+        }
+    });
+    on(&by_id("maps-search"), "input", |_: web_sys::Event| render_map_list(&input("maps-search").value()));
+    on(&by_id("maps-search"), "keydown", |e: KeyboardEvent| {
+        if e.key() == "Enter" {
+            if let Some((_, levels)) = grouped_levels(&input("maps-search").value()).into_iter().next() {
+                if let Some(l) = levels.into_iter().next() {
+                    open_level(l);
+                }
+            }
+        }
+    });
+    for b in dom::document().query_selector_all("[data-tview]").unwrap().values() {
+        let b: HtmlElement = b.unwrap().unchecked_into();
+        let b2 = b.clone();
+        on(&b, "click", move |_: MouseEvent| {
+            let v: i32 = b2.get_attribute("data-tview").unwrap().parse().unwrap();
+            app().borrow_mut().renderer.terrain_view = v;
+            for o in dom::document().query_selector_all("[data-tview]").unwrap().values() {
+                let o: HtmlElement = o.unwrap().unchecked_into();
+                let on = o.get_attribute("data-tview").as_deref() == Some(&v.to_string());
+                let _ = o.set_attribute("aria-pressed", if on { "true" } else { "false" });
+            }
+        });
+    }
+}
+
+/// Chinese label for an official ShaderDefs group.
+fn group_label(g: &str) -> &'static str {
+    match g {
+        "Opaque" => "不透明",
+        "OpaqueTwoFace" => "不透明（双面）",
+        "OpaqueDepthEqual" => "不透明（深度相等）",
+        "AlphaTestOpaque" => "镂空（Alpha 测试）",
+        "AlphaTestDepth" => "镂空（深度）",
+        "Motion" => "动画 / 摆动",
+        "MotionTwoFace" => "动画 / 摆动（双面）",
+        "Blended" => "半透明",
+        "BlendedWithBackfaces" => "半透明（含背面）",
+        "BlendedWithBackfacesForeground" => "半透明（前景）",
+        "BlendedBackfacesNoDepth" => "半透明（无深度）",
+        "BlendedDepth" => "半透明（写深度）",
+        "BlendedBackground" => "背景半透明",
+        "Decal" => "贴花",
+        "ObjectDecal" => "物件贴花",
+        "ObjectSkirt" => "物件裙边",
+        "Cloud" => "云",
+        "FogVolume" => "雾体积",
+        "Ocean" | "OceanModel" => "海洋",
+        "Flowers" => "花",
+        "FlowerShadows" => "花影",
+        "LensFlare" => "镜头光晕",
+        "Flames" => "火焰",
+        "Sprites" => "精灵",
+        "Trails" => "拖尾",
+        "Ghostly" => "幽灵",
+        "Skybox" => "天空盒",
+        "Pano" => "全景",
+        "TerrainMats" => "地形材质",
+        "" => "未分组",
+        _ => "其他",
+    }
+}
+
+/// Chinese hint for a ScheduledEvent name (the raw name is always shown too).
+fn event_label(name: &str) -> String {
+    if name == sky_formats::level::CONDITIONAL_EVENT {
+        return "条件触发 · 默认关闭（任务 / 剧情 / 道具）".into();
+    }
+    let n = name.to_ascii_lowercase();
+    let hint = if let Some(s) = n.strip_prefix("season_") {
+        format!("季节 {s}")
+    } else if n.contains("bloom") {
+        "花期".into()
+    } else if n.contains("treasure") {
+        "宝藏日".into()
+    } else if n.contains("cycle") {
+        "循环".into()
+    } else if n.contains("day") {
+        "节日".into()
+    } else {
+        return name.to_string();
+    };
+    format!("{hint} · {name}")
+}
+
+fn layer_row(label: &str, count: usize, on_: bool, sub: bool) -> HtmlElement {
+    let row = el("button", if sub { "layer-row sub" } else { "layer-row" });
+    let _ = row.set_attribute("aria-pressed", if on_ { "true" } else { "false" });
+    row.set_inner_html(&format!(
+        r##"<svg class="eye" aria-hidden="true"><use href="#{}"/></svg><span class="name"></span><span class="count">{}</span>"##,
+        if on_ { "i-eye" } else { "i-eye-off" },
+        fmt_int(count as u64)
+    ));
+    if let Some(n) = row.query_selector(".name").ok().flatten() {
+        n.set_text_content(Some(label));
+    }
+    let _ = row.set_attribute("title", label);
+    let _ = row.set_attribute("aria-label", &format!("{label}，{}", if on_ { "显示中" } else { "已隐藏" }));
+    row
+}
+
+fn layer_head(host: &HtmlElement, title: &str, open: bool, toggle: impl Fn() + 'static) {
+    let h = el("button", "layer-head");
+    let _ = h.set_attribute("aria-expanded", if open { "true" } else { "false" });
+    h.set_text_content(Some(title));
+    on(&h, "click", move |_: MouseEvent| {
+        toggle();
+        render_layers();
+    });
+    host.append_child(&h).unwrap();
+}
+
+pub fn render_layers() {
+    let host = by_id("layers");
+    clear(&host);
+    let (vis, counts) = {
+        let a = app();
+        let a = a.borrow();
+        (a.renderer.layer_visible, a.layer_counts)
+    };
+    let (open_groups, open_events, hidden_groups, show_events, hidden_events, group_counts, event_counts, ev_total) = {
+        let a = app();
+        let a = a.borrow();
+        let mut gc: BTreeMap<String, usize> = BTreeMap::new();
+        let mut ec: Vec<(String, usize)> = Vec::new();
+        let mut ev_total = 0usize;
+        if let Some(l) = &a.level {
+            ec = l.events.iter().map(|n| (n.clone(), 0)).collect();
+            for b in &l.batches {
+                if b.layer == Layer::Sky {
+                    continue;
+                }
+                *gc.entry(b.group.clone()).or_default() += b.instances.len();
+                // The "default-off" pseudo event is its own switch, not part of the activities.
+                let conditional = |e: &u16| l.events.get(*e as usize).map(|n| n == sky_formats::level::CONDITIONAL_EVENT).unwrap_or(false);
+                if b.events.iter().any(|e| !conditional(e)) {
+                    ev_total += b.instances.len();
+                }
+                for &e in &b.events {
+                    if let Some(x) = ec.get_mut(e as usize) {
+                        x.1 += b.instances.len();
+                    }
+                }
+            }
+        }
+        ec.retain(|e| e.1 > 0);
+        (a.ui_open_groups, a.ui_open_events, a.renderer.hidden_groups.clone(), a.renderer.show_events, a.renderer.hidden_events.clone(), gc, ec, ev_total)
+    };
+    for layer in LAYERS {
+        let i = layer as usize;
+        let row = el("button", "layer-row");
+        let _ = row.set_attribute("aria-pressed", if vis[i] { "true" } else { "false" });
+        row.set_inner_html(&format!(
+            r##"<svg class="eye" aria-hidden="true"><use href="#{}"/></svg><span>{}</span><span class="count">{}</span>"##,
+            if vis[i] { "i-eye" } else { "i-eye-off" },
+            layer.label(),
+            fmt_int(counts[i] as u64)
+        ));
+        let _ = row.set_attribute("aria-label", &format!("{}，{}", layer.label(), if vis[i] { "显示中" } else { "已隐藏" }));
+        on(&row, "click", move |_: MouseEvent| {
+            {
+                let a = app();
+                let mut a = a.borrow_mut();
+                a.renderer.layer_visible[i] = !a.renderer.layer_visible[i];
+            }
+            render_layers();
+        });
+        host.append_child(&row).unwrap();
+    }
+
+    // Official material groups (ShaderDefs.lua `group`), largest first.
+    if !group_counts.is_empty() {
+        layer_head(&host, &format!("材质分类 · {}", group_counts.len()), open_groups, || {
+            let a = app();
+            let mut a = a.borrow_mut();
+            a.ui_open_groups = !a.ui_open_groups;
+        });
+        if open_groups {
+            let mut gs: Vec<(String, usize)> = group_counts.into_iter().collect();
+            gs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            for (g, n) in gs {
+                let label = if g.is_empty() { group_label(&g).to_string() } else { format!("{} · {}", group_label(&g), g) };
+                let row = layer_row(&label, n, !hidden_groups.contains(&g), true);
+                on(&row, "click", move |_: MouseEvent| {
+                    {
+                        let a = app();
+                        let mut a = a.borrow_mut();
+                        if !a.renderer.hidden_groups.remove(&g) {
+                            a.renderer.hidden_groups.insert(g.clone());
+                        }
+                    }
+                    render_layers();
+                });
+                host.append_child(&row).unwrap();
+            }
+        }
+    }
+
+    // Disabled objects outside every event graph (quest / story / progress props,
+    // but also permanent pieces such as the Home realm gates): a separate switch,
+    // shown by default and NOT tied to the activity master toggle.
+    let cond = sky_formats::level::CONDITIONAL_EVENT;
+    let event_counts: Vec<(String, usize)> = {
+        if let Some((_, n)) = event_counts.iter().find(|e| e.0 == cond) {
+            let on_ = !hidden_events.contains(cond);
+            let row = layer_row("默认关闭的物件（任务 / 剧情 / 进度）", *n, on_, false);
+            let _ = row.set_attribute("title", "关卡里 enabled=false、且不属于任何活动的物件；游戏按任务、剧情或进度打开，其中也有常驻物件（如遇境的门）");
+            on(&row, "click", move |_: MouseEvent| {
+                {
+                    let a = app();
+                    let mut a = a.borrow_mut();
+                    if !a.renderer.hidden_events.remove(cond) {
+                        a.renderer.hidden_events.insert(cond.to_string());
+                    }
+                }
+                render_layers();
+            });
+            host.append_child(&row).unwrap();
+        }
+        event_counts.into_iter().filter(|e| e.0 != cond).collect()
+    };
+
+    // Event-controlled objects: seasons, days, travelling spirits, …
+    if !event_counts.is_empty() {
+        let master = layer_row("活动物件（季节 / 节日）", ev_total, show_events, false);
+        on(&master, "click", move |_: MouseEvent| {
+            {
+                let a = app();
+                let mut a = a.borrow_mut();
+                a.renderer.show_events = !a.renderer.show_events;
+            }
+            render_layers();
+        });
+        host.append_child(&master).unwrap();
+        layer_head(&host, &format!("活动列表 · {}", event_counts.len()), open_events, || {
+            let a = app();
+            let mut a = a.borrow_mut();
+            a.ui_open_events = !a.ui_open_events;
+        });
+        if open_events {
+            for (name, n) in event_counts {
+                let row = layer_row(&event_label(&name), n, show_events && !hidden_events.contains(&name), true);
+                if !show_events {
+                    let _ = row.set_attribute("disabled", "");
+                }
+                on(&row, "click", move |_: MouseEvent| {
+                    {
+                        let a = app();
+                        let mut a = a.borrow_mut();
+                        if !a.renderer.hidden_events.remove(&name) {
+                            a.renderer.hidden_events.insert(name.clone());
+                        }
+                    }
+                    render_layers();
+                });
+                host.append_child(&row).unwrap();
+            }
+        }
+    }
+}
+
+/// Left panel: every map, grouped by region; click to switch.
+pub fn render_side_maps() {
+    let host = by_id("side-maps");
+    clear(&host);
+    let filter = input("side-maps-search").value();
+    let (current, loading) = {
+        let a = app();
+        let a = a.borrow();
+        (a.level_entry.as_ref().map(|l| l.dir.clone()), a.load.finished.is_none() && a.level_entry.is_some())
+    };
+    let mut n = 0;
+    for (region, levels) in grouped_levels(&filter) {
+        host.append_child(&el_text("div", "grp", &region_label(&region))).unwrap();
+        for l in levels {
+            n += 1;
+            let is_cur = current.as_deref() == Some(l.dir.as_str());
+            let cls = match (is_cur, is_cur && loading) {
+                (true, true) => "opt current loading",
+                (true, false) => "opt current",
+                _ => "opt",
+            };
+            let o = el("button", cls);
+            let _ = o.set_attribute("role", "option");
+            let _ = o.set_attribute("aria-selected", if is_cur { "true" } else { "false" });
+            o.append_child(&el_text("span", "", &l.name)).unwrap();
+            o.append_child(&el_text("span", "meta", &fmt_bytes(l.bytes))).unwrap();
+            let entry = l.clone();
+            on(&o, "click", move |_: MouseEvent| {
+                if app().borrow().level_entry.as_ref().map(|c| c.dir == entry.dir).unwrap_or(false) {
+                    return;
+                }
+                open_level(entry.clone());
+            });
+            host.append_child(&o).unwrap();
+            if is_cur && filter.is_empty() {
+                o.scroll_into_view_with_bool(false);
+            }
+        }
+    }
+    set_text("side-maps-count", &n.to_string());
+}
+
+pub fn select_object(obj: Option<u32>, _scroll_into_view: bool) {
+    {
+        let a = app();
+        let mut a = a.borrow_mut();
+        a.selected_object = obj;
+        let inst = obj.and_then(|o| a.instance_of_object.get(&o).copied());
+        let gl = a.gl.clone();
+        let App { renderer, level, .. } = &mut *a;
+        if let Some(level) = level.as_mut() {
+            renderer.set_selected(&gl, level, inst);
+        }
+    }
+    render_inspector();
+}
+
+pub fn select_instance(inst: Option<u32>) {
+    let obj = inst.and_then(|i| app().borrow().level.as_ref().and_then(|l| l.instances.get(i as usize).map(|x| x.object)));
+    select_object(obj, true);
+}
+
+pub fn focus_selected() {
+    let a = app();
+    let mut a = a.borrow_mut();
+    let Some(obj) = a.selected_object else { return };
+    let bounds = a.instance_of_object.get(&obj).and_then(|&i| a.level.as_ref().and_then(|l| l.instance_world_bounds(i)));
+    let target = match bounds {
+        Some((lo, hi)) => Some((lo, hi)),
+        None => a.rows.get(obj as usize).and_then(|r| r.position).map(|p| (Vec3::from(p) - Vec3::splat(2.0), Vec3::from(p) + Vec3::splat(2.0))),
+    };
+    if let Some((lo, hi)) = target {
+        a.cam.fly_to_bounds(lo, hi);
+    }
+}
+
+fn prop(group: &HtmlElement, k: &str, v: &str, mono: bool) {
+    let p = el("div", "prop");
+    p.append_child(&el_text("span", "k", k)).unwrap();
+    p.append_child(&el_text("span", if mono { "v mono" } else { "v" }, v)).unwrap();
+    group.append_child(&p).unwrap();
+}
+
+fn fmt_v3(v: Vec3) -> String {
+    format!("{:.2}, {:.2}, {:.2}", v.x, v.y, v.z)
+}
+
+pub fn render_inspector() {
+    let host = by_id("inspector");
+    clear(&host);
+    let a = app();
+    let a = a.borrow();
+    let Some(obj) = a.selected_object else {
+        host.append_child(&el_text("div", "empty", "在视口中点击一个物体查看它的属性。")).unwrap();
+        return;
+    };
+    let Some(row) = a.rows.get(obj as usize) else { return };
+    let head = el("div", "prop-group");
+    head.append_child(&el_text("div", "obj-title", row.label.as_deref().unwrap_or(&row.name))).unwrap();
+    if row.label.is_some() {
+        head.append_child(&el_text("span", "caption mono", &row.name)).unwrap();
+    }
+    let tags = el("div", "");
+    let _ = tags.style().set_property("display", "flex");
+    let _ = tags.style().set_property("gap", "4px");
+    let _ = tags.style().set_property("flex-wrap", "wrap");
+    tags.append_child(&el_text("span", "tag", &row.ty)).unwrap();
+    match row.enabled {
+        Some(false) => {
+            let t = el_text("span", "tag warn", "原始 enabled = 关");
+            t.set_title("游戏里平时不启用（活动、季节或剧情阶段才出现）。编辑器默认照常显示。");
+            tags.append_child(&t).unwrap();
+        }
+        Some(true) => {
+            tags.append_child(&el_text("span", "tag", "原始 enabled = 开")).unwrap();
+        }
+        None => {}
+    }
+    head.append_child(&tags).unwrap();
+    host.append_child(&head).unwrap();
+
+    let g = el("div", "prop-group");
+    if let Some(&ii) = a.instance_of_object.get(&obj) {
+        if let Some(inst) = a.level.as_ref().and_then(|l| l.instances.get(ii as usize)) {
+            let m = Mat4::from_cols_array(&inst.transform);
+            let (s, r, t) = m.to_scale_rotation_translation();
+            let (ry, rx, rz) = r.to_euler(glam::EulerRot::YXZ);
+            prop(&g, "位置", &fmt_v3(t), true);
+            prop(&g, "旋转 (°)", &fmt_v3(Vec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees())), true);
+            prop(&g, "缩放", &fmt_v3(s), true);
+            host.append_child(&g).unwrap();
+            let g2 = el("div", "prop-group");
+            prop(&g2, "模型", &inst.resource, false);
+            let key = inst.resource.to_ascii_lowercase();
+            let level = a.level.as_ref().unwrap();
+            let status = if let Some(err) = level.mesh_failures.get(&key) {
+                format!("未加载：{err}")
+            } else if level.pending_meshes().contains(&key) {
+                "加载中".to_string()
+            } else {
+                "已加载".to_string()
+            };
+            prop(&g2, "模型状态", &status, false);
+            prop(&g2, "着色器", &inst.shader, false);
+            prop(&g2, "材质编号", &inst.material.to_string(), true);
+            prop(&g2, "渲染", if inst.render { "是" } else { "否（仅碰撞）" }, false);
+            host.append_child(&g2).unwrap();
+            if !inst.params.is_empty() {
+                let g3 = el("div", "prop-group");
+                g3.append_child(&el_text("span", "section-title", "材质参数")).unwrap();
+                for p in &inst.params {
+                    let v = match &p.value {
+                        ParamValue::Texture(t) if t.is_empty() => "—".to_string(),
+                        ParamValue::Texture(t) => {
+                            let loaded = level.textures.contains_key(&t.to_ascii_lowercase());
+                            format!("{t}{}", if loaded { "" } else { "（未加载）" })
+                        }
+                        ParamValue::Vec4(v) => format!("{:.3}, {:.3}, {:.3}, {:.3}", v[0], v[1], v[2], v[3]),
+                    };
+                    prop(&g3, &p.uniform, &v, true);
+                }
+                host.append_child(&g3).unwrap();
+            }
+        }
+    } else {
+        if let Some(p) = row.position {
+            prop(&g, "位置", &fmt_v3(Vec3::from(p)), true);
+        }
+        prop(&g, "序号", &obj.to_string(), true);
+        host.append_child(&g).unwrap();
+    }
+    let actions = el("div", "actions");
+    let b = el_text("button", "btn", "聚焦");
+    b.set_title("把镜头移到这个物体（F）");
+    on(&b, "click", |_: MouseEvent| focus_selected());
+    actions.append_child(&b).unwrap();
+    host.append_child(&actions).unwrap();
+}
+
+use crate::dom;

@@ -1,0 +1,10 @@
+[package]
+name = "sky-formats"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sky-core.workspace = true
+serde.workspace = true
+glam.workspace = true
+bytemuck.workspace = true

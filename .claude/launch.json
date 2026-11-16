@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "sky-editor-dev",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["scripts/dev.py", "--port", "8137", "--assets", "D:/Steam/steamapps/common/Sky Children of the Light"],
+      "port": 8137
+    }
+  ]
+}

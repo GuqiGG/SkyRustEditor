@@ -1,0 +1,989 @@
+{
+ "_doc": "参数语义表：引擎在代码里绑定、数据文件里没有直接写出的东西。适配新版本时只改这里，不改着色器。confidence: verified = 由官方数据或反编译的官方着色器确证；inferred = 从命名/用法推断；guess = 暂定值，需要和游戏截图对比校准。",
+ "shaderVariant": "13f",
+ "terrain": {
+  "_doc": "引擎内置地形材质表，逆向自 Sky.exe sub_140F65D00（每个 sub_140F6EAD0(table,id) 创建一项；shader 在 +0x40，采样器名 +0x00..0x18，贴图名 +0x20..0x38，颜色 +0x50 = HSV(h弧度,s,v)→RGB 后逐通道 pow(2.2)，见 sub_1400523F0）。没写 shader 的项从 base 项复制（sub_140F6DAB0 + sub_140F6F6E0）。混合权重放在 a_normal.w（官方 VS 确证）。",
+  "depthShader": {
+   "name": "TerrainDepth",
+   "confidence": "verified"
+  },
+  "drawOrder": [
+   "RockFaceSh",
+   "RockFaceRainSh",
+   "SandSh",
+   "SandRainSh",
+   "SnowSh",
+   "GrassSh"
+  ],
+  "blend": {
+   "src": "SRC_ALPHA",
+   "dst": "ONE_MINUS_SRC_ALPHA",
+   "depthWrite": false,
+   "depthFunc": "LEQUAL",
+   "confidence": "inferred",
+   "_why": "官方 FS 输出 alpha = 覆盖度，rgb 已按 (1-a+a²) 预处理，只有 SRC_ALPHA/1-SRC_ALPHA 能在 a=0 时保留背景、a=1 时得到材质色"
+  },
+  "textures": {
+   "u_waterSim": {
+    "solid": [
+     0,
+     0,
+     0,
+     0
+    ],
+    "confidence": "guess"
+   },
+   "u_lightPRTex": {
+    "solid": [
+     0,
+     0,
+     0,
+     0
+    ],
+    "confidence": "verified",
+    "_why": "动态光 tile 表；全 0 时官方着色器的魔数校验失败，走无动态光分支"
+   },
+   "u_lightCSTex": {
+    "solid": [
+     0,
+     0,
+     0,
+     0
+    ],
+    "confidence": "verified"
+   },
+   "u_probeCube": {
+    "solidCube": [
+     128,
+     128,
+     128,
+     255
+    ],
+    "confidence": "guess"
+   }
+  },
+  "perObject": {
+   "u_matColor": {
+    "from": "engine material colour; LevelMaterial.baseColor replaces it when it is not (1,1,1)",
+    "confidence": "inferred"
+   },
+   "u_matUvScale": {
+    "value": 1.0,
+    "confidence": "guess"
+   },
+   "u_matMetalness": {
+    "value": 0.0,
+    "confidence": "guess"
+   },
+   "u_matRoughness": {
+    "value": 0.5,
+    "confidence": "guess"
+   }
+  },
+  "materials": {
+   "1": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "RockHeightCliffSh",
+     "u_sideGeoTexture": "RockHeightCliffSh"
+    },
+    "hsv": null,
+    "color": null,
+    "base": null,
+    "confidence": "inferred"
+   },
+   "80": {
+    "shader": "CloudSh",
+    "textures": {},
+    "hsv": [
+     2.356194,
+     0.0,
+     0.7
+    ],
+    "color": [
+     0.45626,
+     0.45626,
+     0.45626
+    ],
+    "base": null,
+    "confidence": "verified"
+   },
+   "16": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "CliffSh",
+     "u_sideGeoTexture": "CliffSh"
+    },
+    "hsv": [
+     3.036873,
+     0.25,
+     0.16
+    ],
+    "color": [
+     0.00942,
+     0.01774,
+     0.01678
+    ],
+    "base": null,
+    "confidence": "inferred"
+   },
+   "18": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "CliffSh",
+     "u_sideGeoTexture": "CliffSh"
+    },
+    "hsv": [
+     3.036873,
+     0.25,
+     0.16
+    ],
+    "color": [
+     0.00942,
+     0.01774,
+     0.01678
+    ],
+    "base": 16,
+    "confidence": "inferred"
+   },
+   "17": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "SoilSh",
+     "u_sideGeoTexture": "SoilSh"
+    },
+    "hsv": [
+     3.333579,
+     0.24,
+     0.35
+    ],
+    "color": [
+     0.05429,
+     0.08994,
+     0.0993
+    ],
+    "base": 16,
+    "confidence": "inferred"
+   },
+   "27": {
+    "shader": "RockFaceRainSh",
+    "textures": {
+     "u_topGeoTexture": "SoilSh",
+     "u_sideGeoTexture": "SoilSh"
+    },
+    "hsv": [
+     3.333579,
+     0.24,
+     0.01
+    ],
+    "color": [
+     2e-05,
+     4e-05,
+     4e-05
+    ],
+    "base": 17,
+    "confidence": "verified"
+   },
+   "20": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WallSh",
+     "u_sideGeoTexture": "WallSh"
+    },
+    "hsv": [
+     3.333579,
+     0.24,
+     0.01
+    ],
+    "color": [
+     2e-05,
+     4e-05,
+     4e-05
+    ],
+    "base": 16,
+    "confidence": "inferred"
+   },
+   "19": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "CliffSh",
+     "u_sideGeoTexture": "CliffSh"
+    },
+    "hsv": [
+     0.610865,
+     0.0,
+     0.7
+    ],
+    "color": [
+     0.45626,
+     0.45626,
+     0.45626
+    ],
+    "base": 16,
+    "confidence": "inferred"
+   },
+   "21": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "GoldSh",
+     "u_sideGeoTexture": "GoldSh"
+    },
+    "hsv": [
+     3.036873,
+     0.25,
+     0.2
+    ],
+    "color": [
+     0.0154,
+     0.02899,
+     0.02742
+    ],
+    "base": 16,
+    "confidence": "inferred"
+   },
+   "22": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "GlacierSh",
+     "u_sideGeoTexture": "GlacierSh"
+    },
+    "hsv": [
+     0.610865,
+     1.0,
+     0.7
+    ],
+    "color": [
+     0.45626,
+     0.13939,
+     0.0
+    ],
+    "base": 16,
+    "confidence": "inferred"
+   },
+   "23": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "TileCeilingSh",
+     "u_sideGeoTexture": "TileCeilingSh"
+    },
+    "hsv": [
+     3.228859,
+     0.225,
+     0.65
+    ],
+    "color": [
+     0.22124,
+     0.37181,
+     0.38762
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "24": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "TileFloorSh",
+     "u_sideGeoTexture": "WallSh"
+    },
+    "hsv": [
+     3.141593,
+     0.0,
+     0.5
+    ],
+    "color": [
+     0.21764,
+     0.21764,
+     0.21764
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "25": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "TileFloorSh",
+     "u_sideGeoTexture": "CliffSh"
+    },
+    "hsv": [
+     3.036873,
+     0.25,
+     0.12
+    ],
+    "color": [
+     0.005,
+     0.00942,
+     0.00891
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "26": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "BrickSh",
+     "u_sideGeoTexture": "BrickSh"
+    },
+    "hsv": [
+     3.141593,
+     0.0,
+     0.5
+    ],
+    "color": [
+     0.21764,
+     0.21764,
+     0.21764
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "28": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "CliffWetSh",
+     "u_sideGeoTexture": "CliffWetSh"
+    },
+    "hsv": [
+     3.036873,
+     0.25,
+     0.16
+    ],
+    "color": [
+     0.00942,
+     0.01774,
+     0.01678
+    ],
+    "base": 16,
+    "confidence": "inferred"
+   },
+   "29": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WallSh",
+     "u_sideGeoTexture": "WallSh"
+    },
+    "hsv": [
+     3.141593,
+     0.42,
+     0.1
+    ],
+    "color": [
+     0.0019,
+     0.00631,
+     0.00631
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "30": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WoodSh",
+     "u_sideGeoTexture": "WoodSh"
+    },
+    "hsv": [
+     0.610865,
+     0.0,
+     0.7
+    ],
+    "color": [
+     0.45626,
+     0.45626,
+     0.45626
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "7": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WoodPlankSh",
+     "u_sideGeoTexture": "WoodPlankSh"
+    },
+    "hsv": [
+     0.610865,
+     0.0,
+     0.4
+    ],
+    "color": [
+     0.13321,
+     0.13321,
+     0.13321
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "5": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WoodSh",
+     "u_sideGeoTexture": "WoodSh"
+    },
+    "hsv": [
+     0.610865,
+     0.9,
+     0.2
+    ],
+    "color": [
+     0.02899,
+     0.01031,
+     0.00018
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "8": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WoodPlankSh",
+     "u_sideGeoTexture": "WoodPlankSh"
+    },
+    "hsv": [
+     0.610865,
+     0.0,
+     0.2
+    ],
+    "color": [
+     0.02899,
+     0.02899,
+     0.02899
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "32": {
+    "shader": "SandSh",
+    "textures": {
+     "u_normalTex": "Noise3Ch",
+     "u_grassMaskTexture": "SandMask"
+    },
+    "hsv": [
+     2.96706,
+     0.05,
+     0.2
+    ],
+    "color": [
+     0.0259,
+     0.02899,
+     0.02846
+    ],
+    "base": null,
+    "confidence": "verified"
+   },
+   "34": {
+    "shader": "SandSh",
+    "textures": {
+     "u_normalTex": "Noise3Ch",
+     "u_grassMaskTexture": "SandMask"
+    },
+    "hsv": [
+     2.96706,
+     0.05,
+     0.2
+    ],
+    "color": [
+     0.0259,
+     0.02899,
+     0.02846
+    ],
+    "base": 32,
+    "confidence": "verified"
+   },
+   "36": {
+    "shader": "SandSh",
+    "textures": {
+     "u_normalTex": "Noise3Ch",
+     "u_grassMaskTexture": "SandMask"
+    },
+    "hsv": [
+     2.96706,
+     0.05,
+     0.2
+    ],
+    "color": [
+     0.0259,
+     0.02899,
+     0.02846
+    ],
+    "base": 32,
+    "confidence": "verified"
+   },
+   "33": {
+    "shader": "SandRainSh",
+    "textures": {
+     "u_normalTex": "Noise3Ch",
+     "u_grassMaskTexture": "SandMask"
+    },
+    "hsv": [
+     2.96706,
+     0.03,
+     0.4
+    ],
+    "color": [
+     0.12457,
+     0.13321,
+     0.13175
+    ],
+    "base": 32,
+    "confidence": "verified"
+   },
+   "35": {
+    "shader": "SnowSh",
+    "textures": {
+     "u_normalTex": "Noise3Ch",
+     "u_normalTex2": "OceanNormal",
+     "u_grassMaskTexture": "SandMask"
+    },
+    "hsv": [
+     0.523599,
+     0.05,
+     0.2
+    ],
+    "color": [
+     0.02899,
+     0.02742,
+     0.0259
+    ],
+    "base": 32,
+    "confidence": "verified"
+   },
+   "48": {
+    "shader": "GrassSh",
+    "textures": {
+     "u_grassNorm1Tex": "GrassNorTex0",
+     "u_grassNorm2Tex": "GrassNorTex1",
+     "u_grassMaskTex": "GrassMask"
+    },
+    "hsv": [
+     1.623156,
+     0.4,
+     0.25
+    ],
+    "color": [
+     0.02742,
+     0.04737,
+     0.0154
+    ],
+    "base": null,
+    "confidence": "verified"
+   },
+   "50": {
+    "shader": "GrassSh",
+    "textures": {
+     "u_grassNorm1Tex": "GrassNorTex0",
+     "u_grassNorm2Tex": "GrassNorTex1",
+     "u_grassMaskTex": "GrassMask"
+    },
+    "hsv": [
+     1.623156,
+     0.4,
+     0.25
+    ],
+    "color": [
+     0.02742,
+     0.04737,
+     0.0154
+    ],
+    "base": 48,
+    "confidence": "verified"
+   },
+   "49": {
+    "shader": "GrassSh",
+    "textures": {
+     "u_grassNorm1Tex": "GrassNorTex0",
+     "u_grassNorm2Tex": "GrassNorTex1",
+     "u_grassMaskTex": "GrassMask"
+    },
+    "hsv": [
+     1.570796,
+     0.4,
+     0.37
+    ],
+    "color": [
+     0.06868,
+     0.11221,
+     0.03647
+    ],
+    "base": 48,
+    "confidence": "verified"
+   },
+   "51": {
+    "shader": "GrassSh",
+    "textures": {
+     "u_grassNorm1Tex": "GrassNorTex0",
+     "u_grassNorm2Tex": "GrassNorTex1",
+     "u_grassMaskTex": "GrassMask"
+    },
+    "hsv": [
+     1.745329,
+     0.3,
+     0.25
+    ],
+    "color": [
+     0.02899,
+     0.04737,
+     0.02161
+    ],
+    "base": 48,
+    "confidence": "verified"
+   },
+   "2": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WallSh",
+     "u_sideGeoTexture": "WallSh"
+    },
+    "hsv": [
+     1.623156,
+     0.4,
+     0.25
+    ],
+    "color": [
+     0.02742,
+     0.04737,
+     0.0154
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "3": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WallSh",
+     "u_sideGeoTexture": "WallSh"
+    },
+    "hsv": [
+     1.623156,
+     0.4,
+     0.25
+    ],
+    "color": [
+     0.02742,
+     0.04737,
+     0.0154
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "6": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WallSh",
+     "u_sideGeoTexture": "WallSh"
+    },
+    "hsv": [
+     1.623156,
+     0.4,
+     0.25
+    ],
+    "color": [
+     0.02742,
+     0.04737,
+     0.0154
+    ],
+    "base": 3,
+    "confidence": "inferred"
+   },
+   "4": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WallSh",
+     "u_sideGeoTexture": "WallSh"
+    },
+    "hsv": [
+     1.623156,
+     0.4,
+     0.25
+    ],
+    "color": [
+     0.02742,
+     0.04737,
+     0.0154
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "31": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WallSh",
+     "u_sideGeoTexture": "WallSh"
+    },
+    "hsv": [
+     1.623156,
+     0.4,
+     0.25
+    ],
+    "color": [
+     0.02742,
+     0.04737,
+     0.0154
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "37": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "CliffWetSh",
+     "u_sideGeoTexture": "CliffWetSh"
+    },
+    "hsv": [
+     1.623156,
+     0.4,
+     0.25
+    ],
+    "color": [
+     0.02742,
+     0.04737,
+     0.0154
+    ],
+    "base": 28,
+    "confidence": "inferred"
+   },
+   "52": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WallSh",
+     "u_sideGeoTexture": "WallSh"
+    },
+    "hsv": [
+     1.623156,
+     0.4,
+     0.25
+    ],
+    "color": [
+     0.02742,
+     0.04737,
+     0.0154
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   },
+   "53": {
+    "shader": "RockFaceSh",
+    "textures": {
+     "u_topGeoTexture": "WallSh",
+     "u_sideGeoTexture": "WallSh"
+    },
+    "hsv": [
+     1.623156,
+     0.4,
+     0.25
+    ],
+    "color": [
+     0.02742,
+     0.04737,
+     0.0154
+    ],
+    "base": 20,
+    "confidence": "inferred"
+   }
+  },
+  "default": {
+   "shader": "RockFaceSh",
+   "textures": {
+    "u_topGeoTexture": "RockHeightCliffSh",
+    "u_sideGeoTexture": "RockHeightCliffSh"
+   },
+   "confidence": "verified",
+   "_why": "material 1 in the engine table"
+  }
+ },
+ "frame": {
+  "_doc": "PerFrameUniforms（1584 B，名字和偏移来自 .ref）。环境取包含镜头的 EnvNode，默认取体积最大的那个。",
+  "u_viewProj": {
+   "from": "camera, Vulkan clip (z 0..1, y down)",
+   "confidence": "verified"
+  },
+  "u_camMat": {
+   "from": "camera world matrix",
+   "confidence": "inferred"
+  },
+  "u_eyePos": {
+   "from": "camera position",
+   "confidence": "verified"
+  },
+  "u_sunDir": {
+   "from": "EnvNode.sunAngleXZ/sunAngleY (degrees), identical to the official SkyDomeFade formula: normalize(vec3(sin(xz)*cos(y), sin(y), cos(xz)*cos(y)))",
+   "confidence": "verified",
+   "_why": "crates/sky-render/src/sky.rs + SkyDomeFade.frag 里 u_useEnvSun 分支的原文公式"
+  },
+  "u_sunColor": {
+   "from": "EnvNode.sunColor.rgb x sunInt",
+   "confidence": "inferred"
+  },
+  "u_pointLight": {
+   "from": "EnvNode.pointColor.rgb × pointIntensity",
+   "confidence": "inferred"
+  },
+  "u_averageSkyColor": {
+   "from": "mean(EnvNode.tintTop, tintMidTop, tintMidMid) × 0.5",
+   "confidence": "guess",
+   "_why": "引擎很可能从渲染出的天空求平均；天空接入官方着色器后改为实测"
+  },
+  "u_grassSpecularTint": {
+   "from": "EnvNode.grassTint.rgb",
+   "confidence": "inferred"
+  },
+  "u_probeExposure": {
+   "value": 1.0,
+   "confidence": "guess"
+  },
+  "u_lightShadowConsts": {
+   "value": [
+    0,
+    0,
+    1,
+    1
+   ],
+   "confidence": "guess"
+  },
+  "u_windScroll1": {
+   "from": "time × (0.02, 0.013)",
+   "confidence": "guess"
+  },
+  "u_windScroll2": {
+   "from": "time × (-0.011, 0.017)",
+   "confidence": "guess"
+  }
+ },
+ "sky": {
+  "_doc": "关卡天空 = 关卡里的 SkyboxCloud 实例（官方 SkyboxCloud.spv 机器转译）。2026-11-16 依据 Sky.exe 判定：SkyDomeFade 的专属 uniform（u_skyColor/u_horizonColor/u_skyFadeOut/u_highCloudSpeed）和名字本身在 Sky.exe 里出现 0 次、176 个关卡 0 个实例；SkyboxCloud 的 u_alphaMult/u_uvScroll 在 exe 里，u_cloudNoise3D 由引擎作为全局纹理绑定（sub_141493390，字段 +262872）。",
+  "shader": "SkyboxCloud",
+  "confidence": "verified",
+  "perInstance": {
+   "u_model": {
+    "from": "LevelMesh.transform",
+    "confidence": "verified"
+   },
+   "u_uvScroll": {
+    "from": "LevelMesh.shaderParams",
+    "confidence": "verified"
+   },
+   "u_brightness": {
+    "from": "LevelMesh.shaderParams (.x)",
+    "confidence": "verified"
+   },
+   "u_alphaMult": {
+    "from": "LevelMesh.shaderParams (.x)",
+    "confidence": "verified"
+   },
+   "u_texture": {
+    "from": "LevelMesh.shaderParams texture",
+    "confidence": "verified"
+   }
+  },
+  "u_cloudNoise3D": {
+   "from": "CloudFluffy.vol (Tex3D volume slot 17) → CloudBarn Initialize (sub_141492020): f=b/255·2−1; g=f·0.5+0.5; byte=trunc(clamp((g−min)/(max−min),0,1)·255.99); x↔z transposed; 64³ R8; range≤1e-5 → all 255",
+   "confidence": "verified"
+  },
+  "u_cloudWindScrollSpace": {
+   "from": "Σ noiseScrollVelocity × dt × 0.4 (sub_141492DC0; dword_14226A170 = 0.4; default velocity (10,0,0))",
+   "confidence": "inferred",
+   "_why": "累加式里还有一个 |v| 分量的插入没有完全读懂，默认速度下只影响 x 方向的滚动"
+  },
+  "blend": {
+   "src": "SRC_ALPHA",
+   "dst": "ONE_MINUS_SRC_ALPHA",
+   "depth": "off",
+   "confidence": "inferred",
+   "_why": "官方 FS: alpha = 顶点 alpha × u_alphaMult × noise² × 1.6"
+  },
+  "openIssues": [
+   "u_averageSkyColor（SkyboxCloud VS 读取）仍是暂定值：引擎在 sub_141937560 里对 256 个方向做大气散射积分得到，尚未移植"
+  ]
+ },
+ "tonemap": {
+  "_doc": "官方 Tonemap_rec709_sRGB 的输入。着色器输出的已经是 sRGB 编码值，所以这一趟之后不能再编码一次。u_tonemapParams.x = 白点/峰值，.y = 黑位抬升，.z = HUD 亮度，.w = 宽高比校正开关；u_displayShoulderCutoff = 线性区结束点（必须 <1，否则 exp 分支除零）。u_lensLUT 是畸变查表，1x1 白色即恒等；u_hdr 采样场景色；u_ldr/u_hud/u_texTonemapData 只在畸变/HUD/水印路径里用，那些参数全为 0 时不会被读取。",
+  "shader": {
+   "value": "Tonemap_rec709_sRGB",
+   "confidence": "verified"
+  },
+  "u_tonemapParams_x": {
+   "value": [
+    1.0
+   ],
+   "confidence": "guess",
+   "_why": "白点。1.0 时 1.0 线性输入映射到约 0.66 输出。"
+  },
+  "u_tonemapParams_y": {
+   "value": [
+    0.0
+   ],
+   "confidence": "guess",
+   "_why": "黑位抬升，0 为不抬。"
+  },
+  "u_tonemapParams_z": {
+   "value": [
+    0.0
+   ],
+   "confidence": "verified",
+   "_why": "HUD 亮度，只在 u_useHud>0 时用。"
+  },
+  "u_tonemapParams_w": {
+   "value": [
+    1.0
+   ],
+   "confidence": "verified",
+   "_why": "step(1.0,x) 打开宽高比保持；着色器里 _724 分支。"
+  },
+  "u_displayShoulderCutoff": {
+   "value": [
+    0.9
+   ],
+   "confidence": "guess",
+   "_why": "线性区结束在 0.81（cutoff²），以上走指数肩部。必须 <1，否则 _1238=white*(1-cutoff²) 为 0 会除零。"
+  },
+  "u_desaturate": {
+   "value": [
+    0.0
+   ],
+   "confidence": "guess"
+  },
+  "u_tint_r": {
+   "value": [
+    1.0
+   ],
+   "confidence": "guess"
+  },
+  "u_tint_g": {
+   "value": [
+    1.0
+   ],
+   "confidence": "guess"
+  },
+  "u_tint_b": {
+   "value": [
+    1.0
+   ],
+   "confidence": "guess"
+  },
+  "u_paperwhite": {
+   "value": [
+    1.0
+   ],
+   "confidence": "verified",
+   "_why": "着色器里只声明未使用。"
+  },
+  "u_lensDistortion": {
+   "value": [
+    0.0,
+    0.0,
+    1.0,
+    0.0
+   ],
+   "confidence": "guess",
+   "_why": "x=径向强度(0=无畸变)，y=LUT 采样半径(0=固定采样 0,0.5)，z=边缘遮罩阈值(1.0=全画面通过)，w 未用。"
+  },
+  "u_postParams2": {
+   "value": [
+    0.0,
+    0.0,
+    1.0,
+    0.0
+   ],
+   "confidence": "guess",
+   "_why": "x/y/z 是暗角参数，0,0,1 时 _777 恒为 1（无暗角）。"
+  }
+ }
+}

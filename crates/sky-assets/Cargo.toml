@@ -1,0 +1,9 @@
+[package]
+name = "sky-assets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sky-core.workspace = true
+sky-formats.workspace = true
+serde.workspace = true
