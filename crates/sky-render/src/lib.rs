@@ -18,6 +18,7 @@ pub mod foam;
 pub mod vegetation;
 pub mod bloom;
 pub mod models;
+pub mod motion_blur;
 mod motion;
 pub mod official;
 pub mod payload;

@@ -381,6 +381,36 @@ thread_local! {
     /// Scene clock override in seconds (video export steps it by exactly
     /// 1/fps per frame); negative = follow the wall clock.
     pub static FIXED_CLOCK: std::cell::Cell<f64> = const { std::cell::Cell::new(-1.0) };
+    /// Camera and scene time of the previous displayed frame (motion blur).
+    static PREV_CAM: std::cell::Cell<Option<(Camera, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// 180° shutter: the exposure covers the last half of the frame interval.
+const SHUTTER: f32 = 0.5;
+
+/// Sub-frame cameras and scene times for real motion blur. The interval is
+/// the scene-clock step, so frame-exact video export blurs exactly per frame.
+/// One sample (no blur) when the camera is still, on a teleport, or when off.
+fn shutter_samples(prev: Option<(Camera, f32)>, cam: Camera, time: f32, count: u32, diag: f32) -> Vec<(Camera, f32)> {
+    let Some((prev, prev_time)) = prev.filter(|_| count > 1) else { return vec![(cam, time)] };
+    let dt = time - prev_time;
+    let moved = prev.position.distance(cam.position);
+    let turned = (lerp_angle(prev.yaw, cam.yaw, 1.0) - prev.yaw).abs() + (cam.pitch - prev.pitch).abs();
+    if !(dt > 0.0 && dt < 0.25) || (moved < 1e-4 && turned < 1e-5) || moved > diag.max(500.0) * 0.5 || turned > 1.5 {
+        return vec![(cam, time)];
+    }
+    (0..count)
+        .map(|i| {
+            // u = 1 is now; the shutter opens at 1 − SHUTTER.
+            let u = 1.0 - SHUTTER * (1.0 - (i as f32 + 0.5) / count as f32);
+            let mut c = cam;
+            c.position = prev.position.lerp(cam.position, u);
+            c.yaw = lerp_angle(prev.yaw, cam.yaw, u);
+            c.pitch = prev.pitch + (cam.pitch - prev.pitch) * u;
+            c.fov_y = prev.fov_y + (cam.fov_y - prev.fov_y) * u;
+            (c, time - dt * (1.0 - u))
+        })
+        .collect()
 }
 
 struct FrameStats {
@@ -445,6 +475,20 @@ pub fn start_loop() {
                     _ => ((now - a.started_at) / 1000.0) as f32,
                 };
                 a.target.resize(&gl, w as i32, h as i32);
+                if a.motion_blur > 0 && a.accum.is_none() && a.target.hdr {
+                    match sky_render::motion_blur::Accum::new(&gl) {
+                        Ok(acc) => a.accum = Some(acc),
+                        Err(e) => {
+                            crate::dom::log(&format!("motion blur: {e}"));
+                            a.motion_blur = 0;
+                        }
+                    }
+                }
+                let samples = shutter_samples(PREV_CAM.with(|p| p.replace(Some((cam, time)))), cam, time, if a.target.hdr { a.motion_blur } else { 0 }, a.cam.diag);
+                let sample_count = samples.len();
+                let mut stats = None;
+                for (sample_index, (cam, time)) in samples.into_iter().enumerate() {
+                let a = &mut *a;
                 a.target.bind(&gl);
                 // Alpha 0 everywhere: FogUpsample reads opaque.w = 1 as "show over
                 // clouds in front"; the scene passes mask alpha writes.
@@ -454,11 +498,11 @@ pub fn start_loop() {
                 if let Some(env) = a.env.as_mut() {
                     env.set_camera(cam.position);
                 }
-                let crate::app::App { renderer, level, official_terrain, official_sky, official_clouds, official_tonemap, official_models, foam, vegetation, show_vegetation, bloom, programs, frame_ubo, env, terrain_textures, black, white, cube, sem, target, payload, .. } = &mut *a;
+                let crate::app::App { renderer, level, official_terrain, official_sky, official_clouds, official_models, foam, vegetation, show_vegetation, programs, frame_ubo, env, terrain_textures, black, white, cube, sem, target, payload, accum, .. } = &mut *a;
                 if let Some(l) = level.as_mut() {
                     l.animate(&gl, time, &cam);
                 }
-                let stats = level.as_ref().map(|level| {
+                let sub_stats = level.as_ref().map(|level| {
                     let use_official = renderer.terrain_view == 0;
                     let mut ot = |c: &Camera| -> Option<(u32, u64)> {
                         let t = official_terrain.as_ref().filter(|_| use_official)?;
@@ -577,6 +621,18 @@ pub fn start_loop() {
                     gl.color_mask(true, true, true, true);
                     s
                 });
+                stats = stats.or(sub_stats);
+                if sample_count > 1 {
+                    if let Some(acc) = accum.as_mut() {
+                        if let Err(e) = acc.add(&gl, target, 1.0 / sample_count as f32, sample_index == 0) {
+                            crate::dom::log(&format!("motion blur: {e}"));
+                        } else if sample_index + 1 == sample_count {
+                            acc.resolve(&gl, target);
+                        }
+                    }
+                }
+                }
+                let crate::app::App { renderer, official_tonemap, bloom, programs, env, black, white, target, .. } = &mut *a;
                 // Official bloom on the linear HDR scene, before the tonemap.
                 if renderer.terrain_view == 0 {
                     if let (Some(pass), Some(environment)) = (bloom.as_mut(), env.as_ref()) {

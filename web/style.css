@@ -485,3 +485,4 @@ html, body {
 body, .editor, .ct, .ct-modal-bg { -webkit-user-select: none; user-select: none; }
 input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-select: text; }
 .viewport canvas { -webkit-user-drag: none; touch-action: none; }
+.mk-chip.km[aria-pressed="true"]::before { background: #ff6b8a; }

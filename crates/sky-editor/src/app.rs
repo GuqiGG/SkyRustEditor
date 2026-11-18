@@ -75,6 +75,10 @@ pub struct App {
     pub vegetation: Option<sky_render::vegetation::Vegetation>,
     /// Draw grass and flowers (layers panel 草花 switch, persisted).
     pub show_vegetation: bool,
+    /// Real motion blur for camera moves: sub-frames per displayed frame
+    /// (0 = off; layers panel 动态模糊, persisted).
+    pub motion_blur: u32,
+    pub accum: Option<sky_render::motion_blur::Accum>,
     /// Home (遇境) time of day in hours; None = follow the local clock.
     pub time_hour: Option<f32>,
     /// Render resolution multiplier (0.5–2.0), persisted.
@@ -162,6 +166,8 @@ pub fn start() -> Result<(), String> {
         vegetation: None,
         bloom: None,
         show_vegetation: local_get("sky.grass").as_deref() != Some("0"),
+        motion_blur: local_get("sky.mblur").and_then(|v| v.parse().ok()).filter(|n| [0, 4, 8, 16].contains(n)).unwrap_or(0),
+        accum: None,
         time_hour: None,
         collision: Default::default(),
         walker: None,
@@ -1128,6 +1134,30 @@ fn wire_editor() {
         apply_time(Some(v));
     });
     on(&by_id("time-local"), "click", |_: MouseEvent| apply_time(None));
+    // Real motion blur: off / 4 / 8 / 16 sub-frames per frame, persisted.
+    {
+        let paint = |n: u32| {
+            let _ = by_id("btn-mblur").set_attribute("aria-pressed", if n > 0 { "true" } else { "false" });
+            let zh = if n > 0 { format!("动态模糊 ×{n}") } else { "动态模糊".to_owned() };
+            let en = if n > 0 { format!("Motion blur ×{n}") } else { "Motion blur".to_owned() };
+            let b = by_id("btn-mblur");
+            let _ = b.set_attribute("data-en", &en);
+            let _ = b.set_attribute("data-zh", &zh);
+            let english = dom::window().document().and_then(|d| d.document_element()).and_then(|e| e.get_attribute("lang")).is_some_and(|l| l.starts_with("en"));
+            b.set_text_content(Some(if english { &en } else { &zh }));
+        };
+        paint(app().borrow().motion_blur);
+        on(&by_id("btn-mblur"), "click", move |_: MouseEvent| {
+            let n = {
+                let a = app();
+                let mut a = a.borrow_mut();
+                a.motion_blur = match a.motion_blur { 0 => 4, 4 => 8, 8 => 16, _ => 0 };
+                a.motion_blur
+            };
+            local_set("sky.mblur", &n.to_string());
+            paint(n);
+        });
+    }
     // Per-kind marker visibility (layers panel chips), persisted.
     let hidden = local_get("sky.hiddenMarkers").unwrap_or_default();
     for k in 0..6i32 {
