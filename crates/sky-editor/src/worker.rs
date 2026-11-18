@@ -119,7 +119,9 @@ async fn run(req: Request, source: JsValue) -> Result<ResponseBody> {
             if index.levels.is_empty() {
                 return Err(Error::not_found("目录结构正确，但没有找到任何关卡（*/Data/Levels/*/Objects.level.bin）。游戏文件可能不完整，请在 Steam 中验证游戏文件完整性。"));
             }
-            Ok(ResponseBody::Index { index: Box::new(index), root })
+            let names: Vec<String> = index.levels.iter().map(|l| l.name.clone()).collect();
+            let titles = level_titles(&v, &root, &names).await;
+            Ok(ResponseBody::Index { index: Box::new(index), root, titles })
         }
         RequestBody::LoadLevel(entry) => {
             let v = vfs()?;
@@ -129,12 +131,16 @@ async fn run(req: Request, source: JsValue) -> Result<ResponseBody> {
             let bytes = vfs()?.read(&path).await?;
             let mut m = Mesh::parse(&bytes).at(path.clone())?;
             let l = m.lods.swap_remove(0);
+            // Only meshes with a usable clip are animated.
+            let skeleton = m.skeleton.take().filter(|s| !s.frames.is_empty() && !l.skin.is_empty());
             Ok(ResponseBody::Mesh(Box::new(MeshData {
                 key,
                 vertex_count: l.vertex_count,
                 positions: l.positions,
                 normals: l.normals,
                 uvs: l.uvs,
+                skin: if skeleton.is_some() { l.skin } else { Vec::new() },
+                skeleton,
                 indices: l.indices,
                 bounds_min: l.bounds_min,
                 bounds_max: l.bounds_max,
@@ -189,8 +195,27 @@ async fn load_level(v: &Vfs, e: &LevelEntry) -> Result<LevelPayload> {
     let obj_bytes = v.read(obj_path).await?;
     let tg = Tgcl::parse(&obj_bytes).at(obj_path.clone())?;
 
+    let mut mesh_light = std::collections::HashMap::new();
+    let mut mesh_light_vertex = std::collections::HashMap::new();
     let terrain = match &e.baked {
-        Some(p) => match v.read(p).await.and_then(|b| Baked::parse(&b).at(p.clone())) {
+        Some(p) => match v.read(p).await.and_then(|bytes| {
+            let baked = Baked::parse(&bytes).at(p.clone())?;
+            if let Ok(samples) = sky_formats::clouds::mesh_light_vertices(&bytes, &baked) {
+                for index in 0..tg.objects.len() as u32 {
+                    if let Some(sample) = tg.view(index).and_then(|o| o.u32("bstGuid")).and_then(|id| samples.get(&id)) {
+                        mesh_light_vertex.insert(index, sample.clone());
+                    }
+                }
+            }
+            if let Ok(samples) = sky_formats::clouds::mesh_light_samples(&bytes, &baked) {
+                for index in 0..tg.objects.len() as u32 {
+                    if let Some(sample) = tg.view(index).and_then(|o| o.u32("bstGuid")).and_then(|id| samples.get(&id)) {
+                        mesh_light.insert(index, *sample);
+                    }
+                }
+            }
+            Ok(baked)
+        }) {
             Ok(b) => {
                 let t = b.terrain;
                 let chunks = t
@@ -259,6 +284,8 @@ async fn load_level(v: &Vfs, e: &LevelEntry) -> Result<LevelPayload> {
                 .iter()
                 .zip(o.obj.values.iter())
                 .filter_map(|(f, v)| match v {
+                    // Simple fog switch is a 1-byte bool.
+                    sky_formats::tgcl::Value::Pod(b) if f.name == "cheapFogEnabled" && b.len() == 1 => Some((f.name.clone(), vec![f32::from(u8::from(b[0] != 0))])),
                     sky_formats::tgcl::Value::Pod(b) if b.len() >= 4 && b.len() % 4 == 0 => Some((f.name.clone(), sky_formats::tgcl::value_f32s(v))),
                     _ => None,
                 })
@@ -273,14 +300,118 @@ async fn load_level(v: &Vfs, e: &LevelEntry) -> Result<LevelPayload> {
         Some((p, q))
     });
 
+    // Shoreline foam ribbons.
+    let foam_lines: Vec<sky_render::payload::FoamLineData> = tg
+        .objects_of("OceanFoamLine")
+        .filter(|o| o.bool("enabled").unwrap_or(true))
+        .filter_map(|o| {
+            let (points, looped) = sky_formats::motion::rail_points(&tg, o.reference("rail")?)?;
+            Some(sky_render::payload::FoamLineData {
+                points,
+                looped,
+                width: o.f32("width").unwrap_or(3.0),
+                samples_per_unit: o.f32("samplesPerUnit").unwrap_or(0.2),
+                shore_subdivisions: o.u32("shoreSubdivisions").unwrap_or(0) as i32,
+                fade_edges: o.bool("fadeEdges").unwrap_or(true),
+                snap_to_geometry: o.bool("snapToGeometry").unwrap_or(true),
+            })
+        })
+        .collect();
+
+    // Points of interest for the viewport markers.
+    let markers: Vec<sky_render::payload::MapMarker> = {
+        let pos_of = |o: &sky_formats::tgcl::ObjView| -> Option<[f32; 3]> {
+            o.floats::<16>("transform").map(|m| [m[12], m[13], m[14]]).or_else(|| o.floats::<3>("pos"))
+        };
+        let valid = |p: &[f32; 3]| p.iter().all(|v| v.is_finite()) && p.iter().any(|v| v.abs() > 1e-3);
+        let mut v = Vec::new();
+        for (ty, kind) in [("Checkpoint", 0u8), ("LevelLink", 1), ("MapShrine", 2), ("AncientSpirit", 3), ("Npc", 4), ("BenchChat", 5)] {
+            for o in tg.objects_of(ty) {
+                if kind == 4 && !o.bool("enabled").unwrap_or(false) {
+                    continue;
+                }
+                // Checkpoints and spirits place the player / spirit at a referenced marker.
+                let referenced = ["resumeRegion", "spawnPos", "anchor"]
+                    .iter()
+                    .find_map(|f| o.reference(f).and_then(|r| tg.view(r)).and_then(|m| pos_of(&m)));
+                let Some(p) = referenced.filter(valid).or_else(|| pos_of(&o).filter(valid)) else { continue };
+                let label = match kind {
+                    1 => o.str("levelName").unwrap_or("").to_string(),
+                    _ => String::new(),
+                };
+                v.push(sky_render::payload::MapMarker { kind, label, pos: p });
+            }
+        }
+        v
+    };
+
+    // Enabled EnvNode volumes (the rest are switched by events: day/night
+    // cycles, seasons). Blended over the default environment by camera position.
+    let env_fields = |o: &sky_formats::tgcl::ObjView| -> Vec<(String, Vec<f32>)> {
+        let def = &tg.types[o.obj.ty as usize];
+        def.fields
+            .iter()
+            .zip(o.obj.values.iter())
+            .filter_map(|(f, v)| match v {
+                sky_formats::tgcl::Value::Pod(b) if f.name == "cheapFogEnabled" && b.len() == 1 => Some((f.name.clone(), vec![f32::from(u8::from(b[0] != 0))])),
+                sky_formats::tgcl::Value::Pod(b)
+                    if b.len() >= 4 && b.len() % 4 == 0 && !matches!(f.name.as_str(), "bstGuid" | "layer" | "transform" | "pos" | "quat" | "scale" | "falloff") =>
+                {
+                    let values = sky_formats::tgcl::value_f32s(v);
+                    values.iter().all(|x| x.is_finite()).then(|| (f.name.clone(), values))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    // Home's authored night, daylight and sunset EnvNodes (friend's finding).
+    let time_profiles: Vec<Vec<(String, Vec<f32>)>> = if e.name == "CandleSpace" {
+        ["BstNode_405405778", "BstNode_405405781", "BstNode_405405780"]
+            .iter()
+            .map(|name| tg.objects_of("EnvNode").find(|n| n.obj.name == *name).map(|n| env_fields(&n)))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let env_volumes: Vec<sky_render::payload::EnvVolumeData> = tg
+        .objects_of("EnvNode")
+        .filter(|o| o.bool("enabled").unwrap_or(false))
+        .filter_map(|o| {
+            Some(sky_render::payload::EnvVolumeData {
+                object: o.index,
+                transform: o.floats::<16>("transform")?,
+                falloff: o.floats::<1>("falloff").map(|v| v[0]).unwrap_or(0.0),
+                layer: o.pod("layer").filter(|b| b.len() >= 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0),
+                fields: env_fields(&o),
+            })
+        })
+        .collect();
+
     let (mut event_names, event_member) = level::event_membership(&tg);
     // Disabled meshes no ScheduledEvent reaches are switched on by quests,
     // story progress or the server (props, gates, spirit platforms): they get
     // a pseudo-event so the activity switch hides them too.
     let conditional = event_names.len() as u16;
     event_names.push(level::CONDITIONAL_EVENT.to_string());
+    let props = event_names.len() as u16;
+    event_names.push(level::ACTIVITY_PROPS.to_string());
+    let cutscene = event_names.len() as u16;
+    event_names.push(level::CUTSCENE_CHARS.to_string());
 
+    let ocean = tg
+            .objects_of("SetOceanRender")
+            .find(|o| o.bool("autoStart").unwrap_or(false) && o.bool("render").unwrap_or(false))
+            .map(|o| sky_render::payload::OceanParams {
+                brighten: o.bool("brightenOcean").unwrap_or(false) as u8 as f32,
+                blue_tear: o.bool("useBlueTear").unwrap_or(false) as u8 as f32,
+                ripple_speed: o.floats::<1>("rippleSpeedScale").map(|v| v[0]).unwrap_or(1.0),
+                ripple_angle: o.floats::<1>("rippleAngle").map(|v| v[0]).unwrap_or(0.0),
+            });
+
+    let vegetation = crate::vegetation::scatter(&tg, &terrain, &level::materials(&tg));
     Ok(LevelPayload {
+        vegetation,
         name: e.name.clone(),
         region: e.region.clone(),
         terrain,
@@ -290,11 +421,16 @@ async fn load_level(v: &Vfs, e: &LevelEntry) -> Result<LevelPayload> {
             let mats = level::materials(&tg);
             let mut v = level::mesh_instances(&tg);
             v.extend(level::beamo_instances(&tg, &mats));
+            sky_formats::motion::bind(&tg, &mut v);
             for inst in &mut v {
                 if let Some(ev) = event_member.get(&inst.object) {
                     inst.events = ev.clone();
+                } else if level::is_season_asset(&inst.resource) {
+                    inst.events = vec![props];
+                } else if !inst.enabled && level::is_cutscene_char(&inst.resource) {
+                    inst.events = vec![cutscene];
                 } else if !inst.enabled {
-                    inst.events = vec![conditional];
+                    inst.events = vec![if level::is_progress_piece(&inst.resource) { conditional } else { props }];
                 }
             }
             v
@@ -304,6 +440,13 @@ async fn load_level(v: &Vfs, e: &LevelEntry) -> Result<LevelPayload> {
         objects,
         type_counts,
         env,
+        env_volumes,
+        mesh_light,
+        mesh_light_vertex,
+        markers,
+        foam_lines,
+        time_profiles,
+        ocean,
         spawn,
         parse_ms: (js_sys::Date::now() - t0) as f32,
         warnings,
@@ -351,6 +494,125 @@ fn terrain_material_draws(t: &sky_formats::baked::Terrain) -> Vec<sky_render::pa
                 normals[vi * 4 + 3] = ((w * 2.0 - 1.0) * 127.0).round() as i8 as u8;
             }
             sky_render::payload::TerrainMaterialDraw { material, indices, normals }
+        })
+        .collect()
+}
+
+/// Game string keys for levels whose key is not `title_<level>_01` /
+/// `name_<level>` (lowercase level name → key in Localizable.strings).
+const TITLE_ALIASES: &[(&str, &str)] = &[
+    ("dawn_trialsair", "title_air_trial_01"),
+    ("dawn_trialsearth", "title_earth_trial_01"),
+    ("dawn_trialsfire", "title_fire_trial_01"),
+    ("dawn_trialswater", "title_water_trial_01"),
+    ("duskoasis", "title_oasis_01"),
+    ("dusk_crabfield", "name_duskcrabfield"),
+    ("night_jumble", "title_jumble_01"),
+    ("night_infinitedesert", "title_infinitedesert_01"),
+    ("sunset_yetipark", "title_yetipark_01"),
+    ("sunsetvillage_musicshop", "title_sunsetmusicshop_01"),
+    ("mainstreet_soundbath", "title_soundbath_01"),
+    ("mainstreet_storyspace", "name_portal_storyspace"),
+    ("event_daysofmischief", "title_mischief_01"),
+    ("event_personality", "eventboard_name_personality"),
+    ("event_daysofmoonlight_hugemoon", "eventboard_name_moonlight"),
+    ("stormevent_voidspace", "name_darkvoidspace"),
+    ("nightdesert_planets", "title_lp_planet_01"),
+    ("season24void1", "title_stormy_void_memeory_01"),
+];
+
+/// Editor-side descriptive names for levels the game's string table has no
+/// entry for (dev/test/internal scenes and sub-areas). Our own wording.
+const TITLE_FALLBACK: &[(&str, &str)] = &[
+    ("ar_bedroom", "AR 卧室"),
+    ("ar_testlevel", "AR 测试关卡"),
+    ("ar_wheatfield", "AR 麦田"),
+    ("credits", "制作人员名单"),
+    ("duskend_past", "暮土神庙（过去）"),
+    ("duskmid_pastmarket", "最终之城集市"),
+    ("dusk_hiddentemple", "暮土隐秘神殿"),
+    ("dusk_pearlsea", "珍珠海"),
+    ("dusk_triangleend", "宝藏暗礁深处"),
+    ("event_arr_exhaleinhale", "极光音乐会 · 呼吸"),
+    ("event_arr_eyesofachild", "极光音乐会 · 孩子的眼睛"),
+    ("event_arr_runaway", "极光音乐会 · 逃离"),
+    ("event_arr_softinside", "极光音乐会 · 内心柔软"),
+    ("event_arr_theseed", "极光音乐会 · 种子"),
+    ("event_arr_warrior", "极光音乐会 · 战士"),
+    ("event_cinema", "影院"),
+    ("event_daysofmischief_escape", "恶作剧之日 · 逃脱"),
+    ("mainstreetflyingintro", "云巢飞行开场"),
+    ("mainstreet_apartment", "云巢公寓"),
+    ("mainstreet_cafe", "云巢咖啡厅"),
+    ("mainstreet_cafe_wonderland", "仙境咖啡厅"),
+    ("mainstreet_concerthall", "云巢音乐厅"),
+    ("mainstreet_shopoutfits", "云巢服装店"),
+    ("mainstreet_shopprops", "云巢道具店"),
+    ("mainstreet_shopspells", "云巢魔法店"),
+    ("nightend", "禁阁终点"),
+    ("night_go_city", "星空画廊 · 城市"),
+    ("night_go_farm", "星空画廊 · 农场"),
+    ("night_go_field", "星空画廊 · 田野"),
+    ("night_go_island", "星空画廊 · 岛屿"),
+    ("night_go_town", "星空画廊 · 小镇"),
+    ("night_go_tree", "星空画廊 · 树"),
+    ("night_jarcave", "罐子洞穴"),
+    ("night_valleyforest", "姆明谷森林"),
+    ("night_valleyhouse", "姆明之家"),
+    ("night_valleyhousesky", "姆明之家（天空）"),
+    ("nintendo_candlespace", "遇境（Switch）"),
+    ("orbitend", "星光净土 · 终点"),
+    ("orbitmid", "星光净土 · 中段"),
+    ("stormend", "暴风眼终点"),
+    ("sunsetend", "霞谷终点"),
+    ("undergroundoffice", "地下办公室"),
+    ("voidsharedspace", "共享虚空"),
+    ("worldempty", "空场景"),
+];
+
+/// Chinese level names, one per level: from the game's string table
+/// (`data/Strings/zh-Hans.lproj/Localizable.strings`, read-only at runtime)
+/// by `title_<level>_01` → `title_<level>` → `name_<level>` → alias, then the
+/// editor's own fallback names. Returns (lowercase level name, title).
+async fn level_titles(v: &crate::vfs::Vfs, root: &str, levels: &[String]) -> Vec<(String, String)> {
+    const FILE: &str = "zh-Hans.lproj/Localizable.strings";
+    let mut cands = Vec::new();
+    let r = root.trim_end_matches('/');
+    if r.eq_ignore_ascii_case("assets") || r.to_ascii_lowercase().ends_with("/assets") {
+        cands.push(format!("{}Strings/{FILE}", &r[..r.len() - "assets".len()]));
+    }
+    cands.push(format!("data/Strings/{FILE}"));
+    // Desktop exe: serves only the assets dir; strings via its read-only alias.
+    cands.push(format!("__strings/{FILE}"));
+    let mut table: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for c in cands {
+        let Ok(bytes) = v.read(&c).await else { continue };
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let Some(rest) = line.trim().strip_prefix('"') else { continue };
+            let Some((key, val)) = rest.split_once("\" = \"") else { continue };
+            if !(key.starts_with("title_") || key.starts_with("name_") || key.starts_with("eventboard_name_")) {
+                continue;
+            }
+            let val = val.trim_end().trim_end_matches(';').trim_end_matches('"');
+            if !val.is_empty() {
+                table.entry(key.to_ascii_lowercase()).or_insert_with(|| val.to_string());
+            }
+        }
+        if !table.is_empty() {
+            break;
+        }
+    }
+    levels
+        .iter()
+        .filter_map(|name| {
+            let l = name.to_ascii_lowercase();
+            let alias = TITLE_ALIASES.iter().find(|a| a.0 == l).map(|a| a.1.to_string());
+            [Some(format!("title_{l}_01")), Some(format!("title_{l}")), Some(format!("name_{l}")), Some(format!("name_{l}01")), alias]
+                .into_iter()
+                .flatten()
+                .find_map(|k| table.get(&k).cloned())
+                .or_else(|| TITLE_FALLBACK.iter().find(|f| f.0 == l).map(|f| f.1.to_string()))
+                .map(|t| (l, t))
         })
         .collect()
 }

@@ -62,6 +62,10 @@ pub struct SceneTarget {
     u_exposure: Option<WebGlUniformLocation>,
     vao: WebGlVertexArrayObject,
     pub hdr: bool,
+    /// Copy of the opaque depth, sampled by soft blended shaders as `u_opaqueDepth`.
+    depth_copy: Option<crate::clouds::Rt>,
+    /// Opaque HDR colour copy for refractive materials (MeshIceRefraction).
+    color_copy: std::cell::RefCell<Option<crate::clouds::Rt>>,
 }
 
 impl SceneTarget {
@@ -73,6 +77,8 @@ impl SceneTarget {
             fbo: gl.create_framebuffer().ok_or("framebuffer")?,
             color: gl.create_texture().ok_or("texture")?,
             depth: gl.create_texture().ok_or("depth texture")?,
+            depth_copy: None,
+            color_copy: Default::default(),
             ldr_fbo: gl.create_framebuffer().ok_or("framebuffer")?,
             ldr: gl.create_texture().ok_or("texture")?,
             width: 0,
@@ -94,6 +100,13 @@ impl SceneTarget {
         }
         self.width = w;
         self.height = h;
+        if let Some(old) = self.color_copy.get_mut().take() {
+            old.free(gl);
+        }
+        if let Some(old) = self.depth_copy.take() {
+            old.free(gl);
+        }
+        self.depth_copy = crate::clouds::Rt::depth(gl, w, h).ok();
 
         gl.bind_texture(GL::TEXTURE_2D, Some(&self.color));
         let (ifmt, ty) = if self.hdr { (GL::RGBA16F, GL::HALF_FLOAT) } else { (GL::RGBA8, GL::UNSIGNED_BYTE) };
@@ -121,6 +134,37 @@ impl SceneTarget {
         gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.ldr_fbo));
         gl.framebuffer_texture_2d(GL::FRAMEBUFFER, GL::COLOR_ATTACHMENT0, GL::TEXTURE_2D, Some(&self.ldr), 0);
         gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+    }
+
+    /// The opaque depth copied by `capture_depth` (for soft blended shaders).
+    /// Copy the opaque HDR image before any refractive material samples it.
+    pub fn capture_color(&self, gl: &GL) -> Option<WebGlTexture> {
+        let mut copy = self.color_copy.borrow_mut();
+        if copy.is_none() {
+            let format = if self.hdr { GL::RGBA16F } else { GL::RGBA8 };
+            *copy = crate::clouds::Rt::color(gl, self.width, self.height, format, GL::RGBA, true).ok();
+            self.bind(gl);
+        }
+        let copy = copy.as_ref()?;
+        gl.bind_framebuffer(GL::READ_FRAMEBUFFER, Some(&self.fbo));
+        gl.bind_framebuffer(GL::DRAW_FRAMEBUFFER, Some(&copy.fbo));
+        gl.blit_framebuffer(0, 0, self.width, self.height, 0, 0, self.width, self.height, GL::COLOR_BUFFER_BIT, GL::NEAREST);
+        self.bind(gl);
+        Some(copy.tex.clone())
+    }
+
+    pub fn opaque_depth(&self) -> Option<&WebGlTexture> {
+        self.depth_copy.as_ref().map(|t| &t.tex)
+    }
+
+    /// Copy the current scene depth (after the opaque passes).
+    pub fn capture_depth(&self, gl: &GL) {
+        if let Some(t) = &self.depth_copy {
+            gl.bind_framebuffer(GL::READ_FRAMEBUFFER, Some(&self.fbo));
+            gl.bind_framebuffer(GL::DRAW_FRAMEBUFFER, Some(&t.fbo));
+            gl.blit_framebuffer(0, 0, self.width, self.height, 0, 0, self.width, self.height, GL::DEPTH_BUFFER_BIT, GL::NEAREST);
+            self.bind(gl);
+        }
     }
 
     pub fn bind(&self, gl: &GL) {

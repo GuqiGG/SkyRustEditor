@@ -90,6 +90,108 @@ impl<'a> Rd<'a> {
 /// The engine decodes LOD0 into a fixed 12 MiB buffer.
 const LOD0_MAX: usize = 12 << 20;
 
+/// Per-vertex baked mesh light from LOD0, keyed by the object's bstGuid.
+/// Each entry is 12 bytes per *welded* vertex (a_light0, a_light1, a_light2,
+/// RGBA8 each). Welding (verified on every Dawn entry: count == unique
+/// (position, normal) of the .mesh LOD0, and first-occurrence vertex order gives
+/// half the light difference across triangle edges of index order): LOD0
+/// vertices are merged by exact position + normal, ids assigned in vertex
+/// order. A `shared` entry has a single 12-byte sample for the whole mesh.
+/// The trailing per-triangle byte array (one byte per LOD0 triangle) is not
+/// understood yet and is skipped. Only the first part is returned.
+pub fn mesh_light_vertices(data: &[u8], baked: &Baked) -> Result<std::collections::HashMap<u32, Vec<u8>>> {
+    let mut result = std::collections::HashMap::new();
+    let Some(chunk) = baked.chunks.iter().find(|c| c.tag == "LOD0") else { return Ok(result) };
+    let source = data.get(chunk.offset as usize..(chunk.offset as usize + chunk.size as usize))
+        .ok_or_else(|| Error::truncated("LOD0 mesh lighting"))?;
+    let bytes = lz4::decompress_block_max(source, LOD0_MAX)?;
+    let mut reader = Rd { d: &bytes, o: 0 };
+    let count = reader.u32()?;
+    for _ in 0..count {
+        let name_len = reader.u32()? as usize;
+        reader.take(name_len)?;
+        let guid = reader.u32()?;
+        let parts = reader.u32()?;
+        let shared = reader.u8()? != 0;
+        for part in 0..parts {
+            let vertices = reader.u32()? as usize;
+            let face_bytes = reader.u32()? as usize;
+            let packed = reader.take(if shared { 12 } else { vertices * 12 })?;
+            reader.take(face_bytes)?;
+            if part == 0 && guid != 0 {
+                result.insert(guid, packed.to_vec());
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Approximate a mesh's light attributes with its baked per-object samples
+/// until the LOD0 face remap can be paired to the resource's vertex buffers.
+pub fn mesh_light_samples(data: &[u8], baked: &Baked) -> Result<std::collections::HashMap<u32, [u8; 12]>> {
+    let mut result = std::collections::HashMap::new();
+    let Some(chunk) = baked.chunks.iter().find(|c| c.tag == "LOD0") else { return Ok(result) };
+    let source = data.get(chunk.offset as usize..(chunk.offset as usize + chunk.size as usize))
+        .ok_or_else(|| Error::truncated("LOD0 mesh lighting"))?;
+    let bytes = lz4::decompress_block_max(source, LOD0_MAX)?;
+    let mut reader = Rd { d: &bytes, o: 0 };
+    let count = reader.u32()?;
+    for _ in 0..count {
+        let name_len = reader.u32()? as usize;
+        reader.take(name_len)?;
+        let guid = reader.u32()?;
+        let parts = reader.u32()?;
+        let shared = reader.u8()? != 0;
+        let mut sum = [0.0f64; 12];
+        let mut samples = 0u64;
+        let mut first = None;
+        for _ in 0..parts {
+            let vertices = reader.u32()? as usize;
+            let face_bytes = reader.u32()? as usize;
+            let packed = reader.take(if shared { 12 } else { vertices * 12 })?;
+            for sample in packed.chunks_exact(12) {
+                first.get_or_insert_with(|| <[u8; 12]>::try_from(sample).unwrap());
+                let alpha = f64::from(sample[3].max(1)) / 255.0;
+                let unit = |i: usize| f64::from(sample[i]) / 255.0;
+                for i in 0..3 {
+                    sum[i] += unit(i).powi(2) / alpha;
+                }
+                sum[4] += unit(4);
+                sum[5] += unit(5).powi(2);
+                // Blue stores an exponent, alpha its mantissa: averaging the
+                // encoded bytes would dim or amplify mixed point illumination.
+                sum[7] += unit(7) * 2.0f64.powi(i32::from(sample[6]) - 128);
+                for i in 8..12 {
+                    sum[i] += unit(i);
+                }
+                samples += 1;
+            }
+            reader.take(face_bytes)?;
+        }
+        if guid != 0 && samples != 0 {
+            let mut sample = if samples == 1 {
+                first.unwrap()
+            } else {
+                let average = sum.map(|v| v / samples as f64);
+                let unit = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let alpha = (1.0 / average[..3].iter().copied().fold(1.0, f64::max)).clamp(1.0 / 255.0, 1.0);
+                let a = unit(alpha).max(1);
+                let alpha = f64::from(a) / 255.0;
+                let exponent = average[7].max(f64::MIN_POSITIVE).log2().ceil().clamp(-128.0, 127.0) as i32;
+                [
+                    unit((average[0] * alpha).sqrt()), unit((average[1] * alpha).sqrt()),
+                    unit((average[2] * alpha).sqrt()), a, unit(average[4]), unit(average[5].sqrt()),
+                    (exponent + 128) as u8, unit(average[7] / 2.0f64.powi(exponent)),
+                    unit(average[8]), unit(average[9]), unit(average[10]), unit(average[11]),
+                ]
+            };
+            sample[3] = sample[3].max(1);
+            result.insert(guid, sample);
+        }
+    }
+    Ok(result)
+}
+
 impl CloudGrid {
     /// Read the cloud grid of a level from its `BstBaked.meshes` bytes.
     pub fn from_baked(data: &[u8]) -> Result<Option<CloudGrid>> {

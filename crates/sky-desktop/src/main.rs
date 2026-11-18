@@ -175,6 +175,18 @@ fn percent_decode(s: &str) -> String {
 fn serve(assets: &Path, list: &OnceLock<Vec<u8>>, req: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let path = percent_decode(req.uri().path());
     if let Some(rel) = path.strip_prefix("/__assets/") {
+        // Read-only alias for the localized string table next to assets
+        // (`data/Strings`), used for the Chinese map names.
+        if let Some(srel) = rel.strip_prefix("__strings/") {
+            if srel.split('/').any(|p| p == ".." || p.contains(':')) || !srel.ends_with(".strings") {
+                return respond(StatusCode::FORBIDDEN, "text/plain", b"forbidden".to_vec());
+            }
+            let dir = assets.parent().map(|p| p.join("Strings")).unwrap_or_default();
+            return match std::fs::read(dir.join(srel)) {
+                Ok(b) => respond(StatusCode::OK, "text/plain; charset=utf-8", b),
+                Err(_) => respond(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec()),
+            };
+        }
         if rel == "__list.json" {
             return respond(StatusCode::OK, "application/json", list.get_or_init(|| listing(assets)).clone());
         }

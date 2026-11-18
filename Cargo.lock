@@ -2128,6 +2128,7 @@ name = "sky-tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "glam",
  "serde_json",
  "sky-assets",
  "sky-core",

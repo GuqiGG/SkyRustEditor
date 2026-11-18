@@ -17,6 +17,7 @@ pub mod luadefs;
 pub mod clouds;
 pub mod lz4;
 pub mod mesh;
+pub mod motion;
 pub mod meshopt;
 pub mod shader_ref;
 pub mod tgcl;

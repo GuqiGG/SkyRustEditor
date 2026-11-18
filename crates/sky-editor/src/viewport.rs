@@ -22,6 +22,11 @@ const LOOK_SENS: f32 = 0.0025;
 const DOLLY_RATE: f32 = 14.0; // 1/s, exponential approach
 const FLY_TIME: f32 = 0.45; // s
 
+thread_local! {
+    static OM_MODE: std::cell::Cell<u8> = std::cell::Cell::new(crate::dom::url_param("om").and_then(|v| v.bytes().next()).unwrap_or(b'a'));
+    static OCEAN_LOGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct Fly {
     from: Vec3,
     to: Vec3,
@@ -209,6 +214,13 @@ pub fn wire(canvas: &HtmlCanvasElement) {
                 e.prevent_default();
             }
             "KeyF" => app::focus_selected(),
+            // F1: hide / show every floating panel (screenshot / immersive view).
+            "F1" => {
+                e.prevent_default();
+                if let Some(ed) = crate::dom::document().get_element_by_id("screen-editor") {
+                    let _ = ed.class_list().toggle("ui-hidden");
+                }
+            }
             "Escape" => app::select_object(None, false),
             _ => {}
         }
@@ -336,14 +348,28 @@ pub fn start_loop() {
                 }
                 a.cam.cam.aspect = w as f32 / h as f32;
                 let cam = a.cam.cam;
+                if let Some(p) = a.payload.as_ref() {
+                    crate::app::update_markers(&p.markers, &cam, canvas.client_width() as f32, canvas.client_height() as f32);
+                }
+                if let (Some(_), Some(entry)) = (a.level.as_ref(), a.level_entry.as_ref()) {
+                    crate::app::update_cam_hud(&cam, &entry.name);
+                }
                 let gl = a.gl.clone();
                 let time = ((now - a.started_at) / 1000.0) as f32;
                 a.target.resize(&gl, w as i32, h as i32);
                 a.target.bind(&gl);
-                gl.clear_color(0.051, 0.059, 0.071, 1.0);
+                // Alpha 0 everywhere: FogUpsample reads opaque.w = 1 as "show over
+                // clouds in front"; the scene passes mask alpha writes.
+                gl.clear_color(0.051, 0.059, 0.071, 0.0);
                 gl.clear_depth(0.0); // reversed Z: 0 = infinitely far
                 gl.clear(web_sys::WebGl2RenderingContext::COLOR_BUFFER_BIT | web_sys::WebGl2RenderingContext::DEPTH_BUFFER_BIT);
-                let crate::app::App { renderer, level, official_terrain, official_sky, official_clouds, official_tonemap, programs, frame_ubo, env, terrain_textures, black, white, cube, sem, target, .. } = &mut *a;
+                if let Some(env) = a.env.as_mut() {
+                    env.set_camera(cam.position);
+                }
+                let crate::app::App { renderer, level, official_terrain, official_sky, official_clouds, official_tonemap, official_models, foam, vegetation, show_vegetation, bloom, programs, frame_ubo, env, terrain_textures, black, white, cube, sem, target, payload, .. } = &mut *a;
+                if let Some(l) = level.as_mut() {
+                    l.animate(&gl, time, cam.position);
+                }
                 let stats = level.as_ref().map(|level| {
                     let use_official = renderer.terrain_view == 0;
                     let mut ot = |c: &Camera| -> Option<(u32, u64)> {
@@ -356,9 +382,19 @@ pub fn start_loop() {
                         Some(s.draw(&gl, p, c, env.as_ref()?, time, (w as i32, h as i32), white))
                     };
                     let scene_fbo = target.fbo.clone();
+                    // Shared by the cloud composite and the blended-layer setup.
+                    let official_clouds = std::cell::RefCell::new(&mut *official_clouds);
                     let mut oc = |c: &Camera| -> Option<(u32, u64)> {
-                        let clouds = official_clouds.as_mut().filter(|_| use_official)?;
-                        match clouds.draw(&gl, programs, c, env.as_ref()?, time, &scene_fbo, (w as i32, h as i32), black) {
+                        let mut guard = official_clouds.borrow_mut();
+                        let clouds = guard.as_mut().filter(|_| use_official)?;
+                        clouds.auto_exposure = OM_MODE.with(|_| crate::dom::url_param("ae").as_deref() != Some("0"));
+                        clouds.probe_log = crate::dom::url_param("probe").is_some();
+                        const OCEAN_ENABLED: bool = true;
+                        let ocean = payload.as_ref().and_then(|p| p.ocean.as_ref()).filter(|_| OCEAN_ENABLED).map(|o| (o, &*terrain_textures, &*cube));
+                        if ocean.is_none() && !OCEAN_LOGGED.with(|f| f.replace(true)) {
+                            crate::dom::log(&format!("ocean: no SetOceanRender in payload (payload={})", payload.is_some()));
+                        }
+                        match clouds.draw(&gl, programs, c, env.as_ref()?, time, &scene_fbo, (w as i32, h as i32), black, ocean) {
                             Ok(s) => Some(s),
                             Err(e) => {
                                 crate::dom::log(&format!("clouds: {e}"));
@@ -366,8 +402,102 @@ pub fn start_loop() {
                             }
                         }
                     };
-                    renderer.draw(&gl, level, &cam, &mut os, &mut ot, &mut oc)
+                    // Scene alpha stays 0 (see the clear above); scene passes must not write it.
+                    // Engine blended layer: begun after the opaque passes (see opaque_ready).
+                    let alpha_fbo: std::cell::RefCell<Option<web_sys::WebGlFramebuffer>> = std::cell::RefCell::new(None);
+                    // Refractive ice (MeshIceRefraction) samples a copy of the opaque scene colour.
+                    let opaque_color: std::cell::RefCell<Option<web_sys::WebGlTexture>> = std::cell::RefCell::new(None);
+                    let has_ice = level.batches.iter().any(|batch| batch.shader == sky_render::models::ICE);
+                    let scene_fbo2 = target.fbo.clone();
+                    let mut om = |c: &Camera, b: &sky_render::preview::Batch, only: Option<u32>| -> Option<(u32, u64)> {
+                        if !use_official {
+                            return None;
+                        }
+                        // Debug: ?om=0 disables official models, ?om=o opaque/decal only, ?om=t transparent only.
+                        match OM_MODE.with(|m| m.get()) {
+                            b'0' => return None,
+                            b'o' if b.layer == sky_render::preview::Layer::Transparent => return None,
+                            b't' if b.layer != sky_render::preview::Layer::Transparent => return None,
+                            _ => {}
+                        }
+                        let light = payload.as_ref().map(|p| &p.mesh_light)?;
+                        {
+                            // BlendedDepth (MeshIceRefraction) composites the refracted opaque
+                            // scene itself: it draws straight into the scene with depth, after
+                            // the opaque copy, not into the blended layer.
+                            let ice = b.shader == sky_render::models::ICE;
+                            let blended = b.layer == sky_render::preview::Layer::Transparent && !ice;
+                            if ice {
+                                type G = web_sys::WebGl2RenderingContext;
+                                gl.disable(G::BLEND);
+                                gl.depth_mask(true);
+                            }
+                            let layer = alpha_fbo.borrow().clone().filter(|_| blended);
+                            official_models.only_instance = only;
+                            type G = web_sys::WebGl2RenderingContext;
+                            let r = if let Some(f) = &layer {
+                                // Engine blended layer (rtAlpha0/1): the shaders output straight
+                                // (not premultiplied) colour, so both targets use ordinary alpha
+                                // blending; FogUpsample divides by the accumulated alpha.
+                                gl.bind_framebuffer(G::FRAMEBUFFER, Some(f));
+                                gl.blend_func_separate(G::SRC_ALPHA, G::ONE_MINUS_SRC_ALPHA, G::ONE, G::ONE_MINUS_SRC_ALPHA);
+                                let r = official_models.draw(&gl, level, b, programs, env.as_ref()?, c, time, w as f32, h as f32, terrain_textures, white, black, cube, light, &payload.as_ref()?.mesh_light_vertex, target.opaque_depth(), opaque_color.borrow().as_ref());
+                                gl.draw_buffers(&js_sys::Array::of2(&G::COLOR_ATTACHMENT0.into(), &G::COLOR_ATTACHMENT1.into()));
+                                gl.bind_framebuffer(G::FRAMEBUFFER, Some(&scene_fbo2));
+                                gl.blend_func(G::SRC_ALPHA, G::ONE_MINUS_SRC_ALPHA);
+                                gl.color_mask(true, true, true, false);
+                                r
+                            } else {
+                                official_models.draw(&gl, level, b, programs, env.as_ref()?, c, time, w as f32, h as f32, terrain_textures, white, black, cube, light, &payload.as_ref()?.mesh_light_vertex, target.opaque_depth(), opaque_color.borrow().as_ref())
+                            };
+                            r
+                        }
+                    };
+                    let s = renderer.draw(&gl, level, &cam, &mut os, &mut ot, &mut oc, &mut om, &mut |_c: &Camera| {
+                        // Grass and flowers (official GrassBlade / Flower), opaque, before the depth copy.
+                        if use_official && *show_vegetation {
+                            if let (Some(plants), Some(environment)) = (vegetation.as_mut(), env.as_ref()) {
+                                type G = web_sys::WebGl2RenderingContext;
+                                let func = gl.get_parameter(G::DEPTH_FUNC).ok().and_then(|v| v.as_f64()).map(|v| v as u32);
+                                plants.draw(&gl, programs, _c, environment, time, (w as i32, h as i32), terrain_textures, black);
+                                if let Some(f) = func { gl.depth_func(f); }
+                            }
+                        }
+                        target.capture_depth(&gl);
+                        if use_official && has_ice {
+                            *opaque_color.borrow_mut() = target.capture_color(&gl);
+                        }
+                        if use_official {
+                            if let Some(clouds) = official_clouds.borrow_mut().as_mut() {
+                                *alpha_fbo.borrow_mut() = clouds.begin_alpha_layer(&gl, (w as i32, h as i32), &target.depth);
+                                // Shoreline foam (official OceanFoamLine) into the blended layer.
+                                if let (Some(fm), Some(p), Some(env), Some(tex)) = (foam.as_mut(), programs.get(sky_render::foam::SHADER), env.as_ref(), terrain_textures.get(&sky_render::foam::IMAGE.to_ascii_lowercase())) {
+                                    if alpha_fbo.borrow().is_some() {
+                                        type G = web_sys::WebGl2RenderingContext;
+                                        gl.enable(G::BLEND);
+                                        gl.blend_func_separate(G::SRC_ALPHA, G::ONE_MINUS_SRC_ALPHA, G::ONE, G::ONE_MINUS_SRC_ALPHA);
+                                        gl.depth_mask(false);
+                                        gl.enable(G::DEPTH_TEST);
+                                        let _ = fm.draw(&gl, p, env, _c, time, (w as f32, h as f32), tex, black);
+                                    }
+                                }
+                                gl.bind_framebuffer(web_sys::WebGl2RenderingContext::FRAMEBUFFER, Some(&scene_fbo2));
+                                gl.color_mask(true, true, true, false);
+                            }
+                        }
+                    });
+                    gl.color_mask(true, true, true, true);
+                    s
                 });
+                // Official bloom on the linear HDR scene, before the tonemap.
+                if renderer.terrain_view == 0 {
+                    if let (Some(pass), Some(environment)) = (bloom.as_mut(), env.as_ref()) {
+                        if let Err(error) = pass.draw(&gl, programs, target, environment) {
+                            crate::dom::log(&error);
+                            bloom.take().unwrap().free(&gl);
+                        }
+                    }
+                }
                 // The official tonemap reads the HDR scene and writes the sRGB
                 // texture the canvas shows. Without it, present() clamps and
                 // encodes by hand (labelled in the UI).

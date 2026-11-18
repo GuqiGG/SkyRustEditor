@@ -5,3 +5,7 @@
 *.log
 # Reference materials, not project source (large, third-party)
 /Sky Tools
+
+# Large local backups (not source)
+/Sky Rust Editor.zip
+*.zip

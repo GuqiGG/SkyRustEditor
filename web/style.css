@@ -268,3 +268,115 @@ html, body {
 .layer-head:hover { background: var(--bg-2); color: var(--text-1); }
 .layer-head::before { content: ""; width: 0; height: 0; border-left: 4px solid currentColor; border-top: 4px solid transparent; border-bottom: 4px solid transparent; transition: transform 120ms ease; }
 .layer-head[aria-expanded="true"]::before { transform: rotate(90deg); }
+
+/* ---------- Floating glass layout ----------
+   The 3D view fills the window; the top bar, both panels and the status bar
+   float above it as fixed frosted-glass cards (no edge lines). F1 hides them. */
+:root { --glass: rgba(16, 18, 22, 0.52); --glass-strong: rgba(16, 18, 22, 0.64); --glass-blur: blur(22px) saturate(150%); --float-gap: 12px; --card-radius: 14px; --card-shadow: 0 10px 34px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.2); }
+.editor { display: block; background: #000; }
+.editor > .viewport { position: fixed; inset: 0; z-index: 0; }
+.editor > .topbar, .editor > .panel, .editor > .statusbar {
+  position: fixed; z-index: 10; background: var(--glass); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+  border: 0; border-radius: var(--card-radius); box-shadow: var(--card-shadow);
+  transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out);
+}
+.editor > .topbar { top: var(--float-gap); left: var(--float-gap); right: var(--float-gap); height: 46px; padding: 0 10px 0 14px; border-bottom: 0; }
+/* Left column: layers card, then the map card right under it (one gap apart). */
+.editor > .left-col { position: fixed; z-index: 10; top: calc(46px + 2 * var(--float-gap)); left: var(--float-gap); bottom: calc(30px + 2 * var(--float-gap)); width: 272px;
+  display: flex; flex-direction: column; gap: var(--float-gap); pointer-events: none; transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out); }
+.editor > .left-col > .panel { position: static; pointer-events: auto; background: var(--glass); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur);
+  border: 0; border-radius: var(--card-radius); box-shadow: var(--card-shadow); }
+.editor > .left-col > .panel.left { flex: 0 0 auto; max-height: 55%; padding: 6px 4px; overflow: auto; }
+/* Map picker: its own floating card under the layers, collapsible. */
+.editor > .left-col > .panel.maps-panel { flex: 1 1 0; min-height: 120px; padding: 4px; display: flex; flex-direction: column; overflow: hidden; }
+.editor > .left-col > .panel.maps-panel.folded { flex: 0 0 auto; }
+.editor > .left-col > .panel.maps-panel.folded .fold-body { display: none; }
+.maps-panel .fold { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; padding: 8px 10px; border-radius: 10px; }
+.maps-panel .fold:hover { background: rgba(255, 255, 255, 0.06); }
+.maps-panel .fold .chev { margin-left: auto; width: 8px; height: 8px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); opacity: 0.6; transition: transform 180ms var(--ease-out); }
+.maps-panel.folded .fold .chev { transform: rotate(-45deg); }
+.maps-panel .fold-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; flex: 1; padding: 0 6px; }
+.editor .btn.mini { margin-left: auto; height: 22px; padding: 0 8px; font-size: var(--fs-caption); border-radius: 6px; }
+.editor .btn.mini[aria-pressed="false"] { opacity: 0.5; }
+.editor .btn.lang { min-width: 34px; font-weight: 600; }
+/* Floating point-of-interest markers (projected each frame). */
+.markers { position: absolute; inset: 0; pointer-events: none; z-index: 1; overflow: hidden; }
+.marker { pointer-events: auto; cursor: default; transition: padding 200ms var(--ease-out), background-color 200ms var(--ease-out); }
+.marker:hover { z-index: 2; background: rgba(16, 18, 22, 0.72); padding-right: 12px; }
+.marker .xyz { display: inline-flex; gap: 8px; max-width: 0; opacity: 0; overflow: hidden; font-variant-numeric: tabular-nums; color: #aeb3bd;
+  transition: max-width 260ms var(--ease-out), opacity 200ms var(--ease-out), margin 260ms var(--ease-out); }
+.marker:hover .xyz { max-width: 260px; opacity: 1; margin-left: 4px; }
+@media (prefers-reduced-motion: reduce) { .marker, .marker .xyz { transition: none; } }
+.markers.off { display: none; }
+.marker { position: absolute; left: 0; top: 0; transform: translate(-50%, -100%); display: none; align-items: center; gap: 6px; padding: 4px 9px 4px 6px; border-radius: 999px; white-space: nowrap;
+  background: rgba(16, 18, 22, 0.5); -webkit-backdrop-filter: blur(14px) saturate(150%); backdrop-filter: blur(14px) saturate(150%);
+  color: #e8eaee; font-size: 11px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28); will-change: transform; }
+.marker .ic { width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; font-size: 10px; font-weight: 700; color: #fff; }
+.marker.k0 .ic { background: #34c759; } .marker.k1 .ic { background: #0a84ff; } .marker.k2 .ic { background: #bf5af2; }
+.marker.k3 .ic { background: #ffd60a; color: #222; } .marker.k4 .ic { background: #ff9f0a; } .marker.k5 .ic { background: #64d2ff; color: #123; }
+.editor.ui-hidden .markers { opacity: 0; }
+.editor > .panel.right { top: calc(46px + 2 * var(--float-gap)); right: var(--float-gap); width: 300px; max-height: calc(100vh - 46px - 30px - 4 * var(--float-gap)); padding: 6px 4px; overflow: auto; }
+.editor > .statusbar { left: var(--float-gap); right: var(--float-gap); bottom: var(--float-gap); height: 30px; padding: 0 14px; border-top: 0; }
+.editor .panel .section { border: 0; }
+.editor .panel .input, .editor .topbar .segmented { background: rgba(255, 255, 255, 0.06); border-color: transparent; }
+.editor .panel .input:hover { border-color: transparent; background: rgba(255, 255, 255, 0.09); }
+.editor .layer-row:hover, .editor .maplist .opt:hover { background: rgba(255, 255, 255, 0.07); }
+.editor .maplist .opt.current { background: rgba(10, 132, 255, 0.22); }
+/* Viewport overlays sit beside the floating panels, also as glass chips. */
+.editor .viewport .badge { left: calc(272px + 2 * var(--float-gap)); top: calc(46px + 2 * var(--float-gap)); background: var(--glass); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); border-radius: 10px; }
+.editor .viewport .hint { left: calc(272px + 2 * var(--float-gap)); bottom: calc(30px + 2 * var(--float-gap)); background: var(--glass); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); border-radius: 10px; padding: 6px 10px; }
+/* F1: hide everything but the 3D view. */
+.editor.ui-hidden > .topbar { opacity: 0; transform: translateY(-8px); pointer-events: none; }
+.editor.ui-hidden > .left-col { opacity: 0; transform: translateX(-12px); }
+.editor.ui-hidden > .left-col > .panel { pointer-events: none; }
+.editor.ui-hidden > .panel.right { opacity: 0; transform: translateX(12px); pointer-events: none; }
+.editor.ui-hidden > .statusbar { opacity: 0; transform: translateY(8px); pointer-events: none; }
+.editor.ui-hidden .viewport .badge, .editor.ui-hidden .viewport .hint { opacity: 0; }
+@media (max-width: 900px) { .editor > .left-col, .editor > .panel.right { display: none; } .editor .viewport .badge, .editor .viewport .hint { left: var(--float-gap); } }
+@media (prefers-reduced-motion: reduce) { .editor > .topbar, .editor > .panel, .editor > .statusbar { transition: none; } }
+
+
+/* Thin overlay-style scrollbars for the floating panels (no arrow buttons). */
+.editor ::-webkit-scrollbar { width: 6px; height: 6px; background: transparent; }
+.editor ::-webkit-scrollbar-track { background: transparent; }
+.editor ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border-radius: 999px; border: 0; }
+.editor ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
+.editor ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+.editor ::-webkit-scrollbar-corner { background: transparent; }
+.editor * { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.18) transparent; }
+
+/* Map list: foldable region headers, Chinese titles. */
+.maplist .grp.fold { display: flex; align-items: center; gap: 6px; width: 100%; border: 0; background: transparent; font: inherit; font-size: var(--fs-caption); font-weight: 600; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.06em; padding: 10px 8px 4px; cursor: pointer; border-radius: 8px; text-align: left; }
+.maplist .grp.fold:hover { color: var(--text-1); background: rgba(255, 255, 255, 0.05); }
+.maplist .grp.fold .chev { width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); opacity: 0.7; transition: transform 160ms var(--ease-out); flex: none; margin: 0 2px; }
+.maplist .grp.fold.folded .chev { transform: rotate(-45deg); }
+.maplist .grp.fold .meta { margin-left: auto; font-weight: 500; letter-spacing: 0; }
+.maplist .grp.fold .meta.dot::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #0a84ff; margin-right: 6px; vertical-align: 1px; }
+.maplist .opt .zh { color: var(--text-2, #c7cad1); overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; font-size: var(--fs-caption); }
+.maplist .opt > span:first-child { flex: 0 1 auto; }
+/* Marker kind chips in the layers panel. */
+.mk-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0 8px; }
+.mk-chip { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px 0 8px; border: 0; border-radius: 999px; background: rgba(255, 255, 255, 0.06); color: var(--text-3); font: inherit; font-size: var(--fs-caption); cursor: pointer; transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out); }
+.mk-chip::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; opacity: 0.35; }
+.mk-chip[aria-pressed="true"] { color: var(--text-1); background: rgba(255, 255, 255, 0.11); }
+.mk-chip[aria-pressed="true"]::before { opacity: 1; }
+.mk-chip.k0[aria-pressed="true"]::before { background: #34c759; } .mk-chip.k1[aria-pressed="true"]::before { background: #0a84ff; }
+.mk-chip.k2[aria-pressed="true"]::before { background: #bf5af2; } .mk-chip.k3[aria-pressed="true"]::before { background: #ffd60a; }
+.mk-chip.k4[aria-pressed="true"]::before { background: #ff9f0a; } .mk-chip.k5[aria-pressed="true"]::before { background: #64d2ff; }
+.mk-chip:hover { background: rgba(255, 255, 255, 0.15); }
+.markers.hide-k0 .k0, .markers.hide-k1 .k1, .markers.hide-k2 .k2, .markers.hide-k3 .k3, .markers.hide-k4 .k4, .markers.hide-k5 .k5 { display: none !important; }
+/* Portal markers travel on left-click. */
+.marker.go { cursor: pointer; }
+.marker.go:hover { background: rgba(10, 132, 255, 0.55); }
+
+/* Chinese-first map names toggle next to the search box. */
+.maps-tools { display: flex; gap: 6px; align-items: center; }
+.maps-tools .input { flex: 1; min-width: 0; }
+.mk-chip.zh-toggle { height: 28px; flex: none; }
+.mk-chip.zh-toggle[aria-pressed="true"]::before { background: #0a84ff; }
+.map-item .zh { color: var(--text-3); font-size: var(--fs-caption); margin-left: 4px; }
+
+.mk-chip.kg[aria-pressed="true"]::before { background: #7ccf6b; }
+
+/* Camera readout in the status bar (tabular digits so it does not jitter). */
+.statusbar .stat.cam { font-variant-numeric: tabular-nums; color: var(--text-2, #c7cad1); white-space: nowrap; }

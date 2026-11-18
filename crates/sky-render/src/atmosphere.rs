@@ -14,7 +14,8 @@
 //! * `atmosphere_sample` — `u_atmosphereSample` (+0x69A40).
 //!
 //! Every constant is the value read from Sky.exe at the address named next
-//! to it.
+//! to it. `sub_141D9E9B0` is exp2f (FogUpsampleHalf evaluates the same optical
+//! depth with exp2), `sub_141D9EC20` (ramp Gaussians) is expf.
 
 use std::sync::OnceLock;
 
@@ -114,7 +115,7 @@ fn optical_depth(a: &AtmosphereInputs, cam: Vec3, d: Vec3) -> (f32, f32) {
     let dens = [a.atmosphere_density, a.fog_density];
     let scale = v.length() * PATH / s;
     let od = |i: usize| {
-        let x = dens[i] * ((-cam.y * k[i]).exp() - (-alt * k[i]).exp()) * scale / k[i];
+        let x = dens[i] * ((-cam.y * k[i]).exp2() - (-alt * k[i]).exp2()) * scale / k[i];
         if x.is_nan() {
             OD_MAX
         } else {
@@ -137,7 +138,7 @@ pub fn average_skybox(a: &AtmosphereInputs, table: &[Vec4; 64], cam: Vec3, sampl
     for &d in directions() {
         let (od, _) = optical_depth(a, cam, d);
         let p = (d.dot(a.to_sun) * 0.5 + 0.5).powi(2) * -0.7 - 0.3; // dword_141E68B70, dword_141E3BE88
-        let s = (p * sample * od).exp();
+        let s = (p * sample * od).exp2();
         acc += ramp_lookup(table, s);
     }
     (acc * (1.0 / 256.0)).truncate() // dword_141EBDC70
@@ -150,9 +151,9 @@ pub fn sky_radiance(a: &AtmosphereInputs, table: &[Vec4; 64], cam: Vec3, d: Vec3
     let mu = d.dot(a.to_sun);
     let mu2 = mu * mu;
     let ph_r = (0.4 * mu as f64 + 0.4 + 0.2 * mu2 as f64) as f32; // qword_141ED9420, qword_141E6E3C0
-    let ea = (od_a * -5.0).exp(); // dword_141E3CD60
+    let ea = (od_a * -5.0).exp2(); // dword_141E3CD60
     let one_a = 1.0 - ea;
-    let eb = (od_f * -20.0).exp(); // dword_141E4064C
+    let eb = (od_f * -20.0).exp2(); // dword_141E4064C
     let one_b = 1.0 - eb;
     let m = 1.0 / (a.sun_to_moon * 2000.0 + 200.0); // dword_141E3CCB4, dword_141E439D0
     let den = (1.0 + m - mu).max(1e-5); // dword_141DD9F60
@@ -160,7 +161,7 @@ pub fn sky_radiance(a: &AtmosphereInputs, table: &[Vec4; 64], cam: Vec3, d: Vec3
     let sun_term = (Vec3::splat((mu * mu2 - a.sun_to_moon).max(0.0)) + skybox_avg * 3.0) * a.sun_color; // dword_141DCC718
     let blend = (eb as f64 * (mie.min(6400.0) - ph_r) as f64 + ph_r as f64) as f32; // dword_141F6ACF8
     let od_ph = od_a * ph_r;
-    let s = (od_ph * -0.15 * sample).exp(); // dword_141E3BEE8
+    let s = (od_ph * -0.15 * sample).exp2(); // dword_141E3BEE8
     let col = ramp_lookup(table, s).truncate() * a.sun_color * ((od_ph * mu2 + od_ph) * one_a);
     let f = one_b.clamp(0.0, 1.0);
     let rgb = col + (sun_term * blend - col) * f;
@@ -187,4 +188,59 @@ pub fn ambience(a: &AtmosphereInputs, cam: Vec3) -> Ambience {
     }
     let avg = acc * (1.0 / 256.0);
     Ambience { average_sky: avg.truncate(), sky_occlusion: avg.w, average_skybox: skybox, sample }
+}
+
+/// The full 64×64 `AtmosphereTex` (row-major RGBA floats; the engine stores it
+/// as R11G11B10F). Row 0 is `ramp`; each next row is the previous one blurred
+/// with weights 0.4 / 0.2 / 0.4 (dword_141DD9FA0 / dword_141DCE714) at a
+/// spacing of `y/4 + 1` texels, mirrored at both ends (Sky.exe 0x141938D64).
+pub fn atmosphere_texture(tints: &[Vec3; 5]) -> Vec<Vec4> {
+    let mut rows = vec![Vec4::ONE; 64 * 64];
+    rows[..64].copy_from_slice(&ramp(tints, false));
+    for y in 1..64usize {
+        let off = (y >> 2) as i32;
+        for x in 0..64i32 {
+            let left = (x - off - 1).unsigned_abs() as usize;
+            let right = if x + off >= 63 { (125 - off - x) as usize } else { (x + off + 1) as usize };
+            let prev = &rows[(y - 1) * 64..y * 64];
+            let v = prev[x as usize] * 0.2 + (prev[left.min(63)] + prev[right.min(63)]) * 0.4;
+            rows[y * 64 + x as usize] = v;
+        }
+    }
+    rows
+}
+
+/// Sky probe cube (the engine's `ProbeCube`, 32² per face): sky radiance per
+/// direction from `sky_radiance`, lower hemisphere mirrored. Stored as
+/// sqrt(colour) because the official shaders square the sample (probe.xyz²),
+/// alpha 1 (they divide u_probeExposure by it). Face order +X −X +Y −Y +Z −Z.
+/// APPROXIMATION of how the engine fills the cube (AmbienceRays not ported).
+pub fn sky_probe(a: &AtmosphereInputs, cam: Vec3, size: usize) -> Vec<Vec<[f32; 4]>> {
+    let table = ramp(&a.tints, false);
+    let sample = atmosphere_sample(a.to_sun);
+    let skybox = average_skybox(a, &table, cam, sample);
+    let mut faces = Vec::with_capacity(6);
+    for face in 0..6 {
+        let mut px = Vec::with_capacity(size * size);
+        for y in 0..size {
+            for x in 0..size {
+                let u = (x as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+                let v = (y as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+                let d = match face {
+                    0 => Vec3::new(1.0, -v, -u),
+                    1 => Vec3::new(-1.0, -v, u),
+                    2 => Vec3::new(u, 1.0, v),
+                    3 => Vec3::new(u, -1.0, -v),
+                    4 => Vec3::new(u, -v, 1.0),
+                    _ => Vec3::new(-u, -v, -1.0),
+                }
+                .normalize();
+                let d = Vec3::new(d.x, d.y.abs().max(0.02), d.z).normalize();
+                let c = sky_radiance(a, &table, cam, d, skybox, sample).truncate().max(Vec3::ZERO);
+                px.push([c.x.sqrt(), c.y.sqrt(), c.z.sqrt(), 1.0]);
+            }
+        }
+        faces.push(px);
+    }
+    faces
 }

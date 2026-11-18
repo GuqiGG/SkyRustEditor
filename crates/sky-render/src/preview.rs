@@ -103,15 +103,22 @@ uniform vec3 u_sunDir;
 uniform vec4 u_tint;
 uniform float u_alpha;
 uniform float u_alphaTest;
+uniform bool u_foliage;
+uniform vec2 u_selfLit;
 out vec4 o_color;
 void main() {
   vec4 a = texture(u_tex1, v_uv1);
   vec4 b = texture(u_tex2, v_uv2);
-  vec4 t = vec4(a.rgb * b.rgb, a.a);
+  // MeshFoliage*: colour from u_diffuse2Tex, cut-out = diffuse1.r × diffuse2.a.
+  vec4 t = u_foliage ? vec4(b.rgb, a.r * b.a) : vec4(a.rgb * b.rgb, a.a);
   if (t.a < u_alphaTest) discard;
   vec3 n = normalize(v_nrm);
   float ndl = abs(dot(n, u_sunDir));
   vec3 c = t.rgb * u_tint.rgb * (0.6 + 0.4 * ndl);
+  // u_selfLit = (threshold, strength): bright texels glow.
+  float brightness = dot(t.rgb * u_tint.rgb, vec3(0.299, 0.587, 0.114));
+  float glow = max(0.0, brightness - (1.0 - u_selfLit.x));
+  c += t.rgb * u_tint.rgb * (u_selfLit.y * glow / max(u_selfLit.x, 0.0001));
   c = mix(c, vec3(0.30, 0.56, 1.0), v_hl * 0.45);
   o_color = vec4(max(c, 0.0), t.a * u_alpha);
 }"#;
@@ -146,7 +153,10 @@ impl Layer {
 /// Map an official shader group (ShaderDefs.lua) to a preview layer.
 pub fn layer_for_group(group: Option<&str>, shader: &str) -> Layer {
     match group {
-        Some("Skybox" | "Pano" | "BlendedBackground") => Layer::Sky,
+        // BlendedBackground (e.g. LitAlphaColorBackground god lights, distant storm
+        // cards) is a blended list in the engine: it goes through the blended layer
+        // that FogUpsample composites over the atmosphere, not the hidden sky pass.
+        Some("Skybox" | "Pano") => Layer::Sky,
         Some("Decal" | "ObjectDecal" | "ObjectSkirt") => Layer::Decal,
         Some(g) if g.starts_with("Blended") || matches!(g, "Ghostly" | "Trails" | "Flames" | "Sprites" | "LensFlare" | "Cloud" | "FogVolume") => Layer::Transparent,
         Some(_) => Layer::Opaque,
@@ -170,22 +180,31 @@ struct GpuTerrain {
     chunks: Vec<ChunkBounds>,
 }
 
-struct GpuMesh {
-    bufs: (WebGlBuffer, WebGlBuffer, WebGlBuffer, WebGlBuffer),
-    index_count: i32,
+pub(crate) struct GpuMesh {
+    pub(crate) bufs: (WebGlBuffer, WebGlBuffer, WebGlBuffer, WebGlBuffer),
+    pub(crate) index_count: i32,
     bounds: (Vec3, Vec3),
+    /// LOD0 vertex -> welded id (exact position + normal, first-occurrence order),
+    /// the vertex order of the baked mesh light.
+    pub(crate) weld: Vec<u32>,
+    pub(crate) welded: usize,
+    /// Skinned clip: (bind positions 16 B/vertex, bind normals, skin, skeleton).
+    anim: Option<(Vec<u8>, Vec<u8>, Vec<u8>, sky_formats::mesh::Skeleton)>,
 }
 
 /// Everything that makes two instances drawable in one instanced call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BatchKey {
     mesh: String,
+    shader: String,
     tex1: Option<String>,
     tex2: Option<String>,
     scale1: u32,
     off2: (u32, u32),
     tint: [u32; 3],
     alpha_test: bool,
+    alpha_fade: u32,
+    self_lit: [u32; 2],
     layer: Layer,
     group: String,
     events: Vec<u16>,
@@ -193,6 +212,8 @@ struct BatchKey {
 
 pub struct Batch {
     pub mesh: String,
+    /// Official shader of the instances (drawn by `models::OfficialModels` when possible).
+    pub shader: String,
     pub tex1: Option<String>,
     pub tex2: Option<String>,
     pub layer: Layer,
@@ -205,6 +226,8 @@ pub struct Batch {
     off2: [f32; 2],
     tint: [f32; 3],
     alpha_test: bool,
+    alpha_fade: f32,
+    self_lit: [f32; 2],
     vao: Option<WebGlVertexArrayObject>,
     inst_buf: Option<WebGlBuffer>,
     world_min: Vec3,
@@ -220,11 +243,15 @@ pub struct Stats {
 pub struct LevelGpu {
     pub name: String,
     terrain: Option<GpuTerrain>,
-    meshes: HashMap<String, GpuMesh>,
+    pub(crate) meshes: HashMap<String, GpuMesh>,
     pub textures: HashMap<String, WebGlTexture>,
     pub texture_bytes: u64,
     pub batches: Vec<Batch>,
     pub instances: Vec<MeshInstance>,
+    /// (instance, base transform, BIN motion tracks) for animated instances.
+    motion: Vec<(usize, Mat4, Vec<crate::motion::Motion>)>,
+    animated_batches: Vec<usize>,
+    skin_tick: i64,
     instance_batch: Vec<(usize, usize)>,
     mat_tex: WebGlTexture,
     pub bounds_min: Vec3,
@@ -254,6 +281,8 @@ pub struct PreviewRenderer {
     u_m_tint: Option<WebGlUniformLocation>,
     u_m_alpha: Option<WebGlUniformLocation>,
     u_m_alpha_test: Option<WebGlUniformLocation>,
+    u_m_foliage: Option<WebGlUniformLocation>,
+    u_m_self_lit: Option<WebGlUniformLocation>,
     white: WebGlTexture,
     pub caps: Caps,
     pub layer_visible: [bool; 7],
@@ -291,6 +320,8 @@ impl PreviewRenderer {
             u_m_tint: u(&mesh_prog, "u_tint"),
             u_m_alpha: u(&mesh_prog, "u_alpha"),
             u_m_alpha_test: u(&mesh_prog, "u_alphaTest"),
+            u_m_foliage: u(&mesh_prog, "u_foliage"),
+            u_m_self_lit: u(&mesh_prog, "u_selfLit"),
             white: texture::solid(gl, [255, 255, 255, 255]),
             terrain_prog,
             mesh_prog,
@@ -364,12 +395,15 @@ impl PreviewRenderer {
             let group = groups.get(&inst.shader).map(String::as_str).unwrap_or("");
             let key = BatchKey {
                 mesh: inst.resource.to_ascii_lowercase(),
+                shader: inst.shader.clone(),
                 tex1,
                 tex2,
                 scale1: scale1.to_bits(),
                 off2: (off2[0].to_bits(), off2[1].to_bits()),
                 tint: [tint[0].to_bits(), tint[1].to_bits(), tint[2].to_bits()],
                 alpha_test: group.starts_with("AlphaTest") || inst.shader.contains("AlphaTest"),
+                alpha_fade: ShaderParam::vec4(&inst.params, "u_alphaFade").map_or(0.0, |v| v[0].clamp(0.0, 1.0)).to_bits(),
+                self_lit: ShaderParam::vec4(&inst.params, "u_selfLit").map_or([0; 2], |v| [v[0].clamp(0.0, 1.0).to_bits(), v[1].max(0.0).to_bits()]),
                 layer,
                 group: group.to_string(),
                 events: {
@@ -394,7 +428,10 @@ impl PreviewRenderer {
                 off2: [f32::from_bits(k.off2.0), f32::from_bits(k.off2.1)],
                 tint: [f32::from_bits(k.tint[0]), f32::from_bits(k.tint[1]), f32::from_bits(k.tint[2])],
                 alpha_test: k.alpha_test,
+                alpha_fade: f32::from_bits(k.alpha_fade),
+                self_lit: k.self_lit.map(f32::from_bits),
                 mesh: k.mesh,
+                shader: k.shader,
                 tex1: k.tex1,
                 tex2: k.tex2,
                 layer: k.layer,
@@ -414,6 +451,18 @@ impl PreviewRenderer {
                 instance_batch[i as usize] = (bi, k);
             }
         }
+        let motion: Vec<_> = p
+            .instances
+            .iter()
+            .enumerate()
+            .filter_map(|(i, instance)| {
+                let tracks: Vec<_> = instance.motion.iter().filter_map(crate::motion::Motion::new).collect();
+                (!tracks.is_empty()).then_some((i, Mat4::from_cols_array(&instance.transform), tracks))
+            })
+            .collect();
+        let mut animated_batches: Vec<_> = motion.iter().map(|(i, _, _)| instance_batch[*i].0).collect();
+        animated_batches.sort_unstable();
+        animated_batches.dedup();
         if !bmin.is_finite() {
             bmin = Vec3::splat(-100.0);
             bmax = Vec3::splat(100.0);
@@ -430,6 +479,9 @@ impl PreviewRenderer {
             texture_bytes: 0,
             batches,
             instances: p.instances.clone(),
+            motion,
+            animated_batches,
+            skin_tick: -1,
             instance_batch,
             mat_tex,
             bounds_min: bmin,
@@ -448,7 +500,17 @@ impl PreviewRenderer {
         let nrm = gl::buffer_u8(gl, GL::ARRAY_BUFFER, &m.normals);
         let uv = gl::buffer_u8(gl, GL::ARRAY_BUFFER, &m.uvs);
         let ibo = gl::buffer_u32(gl, GL::ELEMENT_ARRAY_BUFFER, &m.indices);
-        let gm = GpuMesh { bufs: (pos, nrm, uv, ibo), index_count: m.indices.len() as i32, bounds: (Vec3::from(m.bounds_min), Vec3::from(m.bounds_max)) };
+        let mut ids: HashMap<[u8; 15], u32> = HashMap::new();
+        let weld: Vec<u32> = (0..m.vertex_count as usize)
+            .map(|v| {
+                let mut k = [0u8; 15];
+                k[..12].copy_from_slice(&m.positions[v * 16..v * 16 + 12]);
+                k[12..].copy_from_slice(&m.normals[v * 4..v * 4 + 3]);
+                let n = ids.len() as u32;
+                *ids.entry(k).or_insert(n)
+            })
+            .collect();
+        let gm = GpuMesh { bufs: (pos, nrm, uv, ibo), index_count: m.indices.len() as i32, bounds: (Vec3::from(m.bounds_min), Vec3::from(m.bounds_max)), weld, welded: ids.len(), anim: m.skeleton.clone().map(|s| (m.positions.clone(), m.normals.clone(), m.skin.clone(), s)) };
         for bi in 0..level.batches.len() {
             if level.batches[bi].mesh == m.key && level.batches[bi].vao.is_none() {
                 self.realise_batch(gl, level, bi, &gm);
@@ -529,8 +591,12 @@ impl PreviewRenderer {
         gl.uniform1f(self.u_m_scale1.as_ref(), b.scale1);
         gl.uniform2f(self.u_m_off2.as_ref(), b.off2[0], b.off2[1]);
         gl.uniform4f(self.u_m_tint.as_ref(), b.tint[0], b.tint[1], b.tint[2], 1.0);
-        gl.uniform1f(self.u_m_alpha.as_ref(), alpha);
-        gl.uniform1f(self.u_m_alpha_test.as_ref(), if b.alpha_test { 0.5 } else { -1.0 });
+        let foliage = b.shader.starts_with("MeshFoliage");
+        // Authored u_alphaFade, as the official shaders apply it: alpha × (1 − fade).
+        gl.uniform1f(self.u_m_alpha.as_ref(), alpha * (1.0 - b.alpha_fade));
+        gl.uniform1f(self.u_m_alpha_test.as_ref(), if foliage { 0.4 } else if b.alpha_test { 0.5 } else { -1.0 });
+        gl.uniform1i(self.u_m_foliage.as_ref(), i32::from(foliage));
+        gl.uniform2f(self.u_m_self_lit.as_ref(), b.self_lit[0], b.self_lit[1]);
         gl.bind_vertex_array(Some(vao));
         gl.draw_elements_instanced_with_i32(GL::TRIANGLES, gm.index_count, GL::UNSIGNED_INT, 0, b.instances.len() as i32);
         stats.draw_calls += 1;
@@ -550,6 +616,8 @@ impl PreviewRenderer {
         official_sky: &mut dyn FnMut(&Camera) -> Option<(u32, u64)>,
         official_terrain: &mut dyn FnMut(&Camera) -> Option<(u32, u64)>,
         official_clouds: &mut dyn FnMut(&Camera) -> Option<(u32, u64)>,
+        official_models: &mut dyn FnMut(&Camera, &Batch, Option<u32>) -> Option<(u32, u64)>,
+        opaque_ready: &mut dyn FnMut(&Camera),
     ) -> Stats {
         let mut stats = Stats { draw_calls: 0, triangles: 0, batches_culled: 0 };
         gl.disable(GL::CULL_FACE);
@@ -582,6 +650,9 @@ impl PreviewRenderer {
         // 1. Sky: painted first with no depth. The official `SkyDomeFade` dome
         //    replaces the baked skybox meshes entirely once it is ready.
         let mut official_dome = false;
+        // Scene alpha stays 0 for the whole scene: FogUpsample treats
+        // opaque.w = 1 as "show this surface through the clouds in front".
+        gl.color_mask(true, true, true, false);
         if self.layer_visible[Layer::Sky as usize] {
             gl.disable(GL::DEPTH_TEST);
             gl.depth_mask(false);
@@ -665,6 +736,16 @@ impl PreviewRenderer {
         gl.uniform_matrix4fv_with_f32_array(self.u_m_vp.as_ref(), false, &vp.to_cols_array());
         let filter = self.batch_filter(level);
         let visible = |b: &&Batch| filter.visible(b) && b.vao.is_some();
+        // Official material when the batch's shader fits; preview otherwise.
+        let mut draw_model = |batch: &Batch, alpha: f32, stats: &mut Stats| {
+            if let Some((calls, triangles)) = official_models(&main, batch, None) {
+                stats.draw_calls += calls;
+                stats.triangles += triangles;
+                gl.use_program(Some(&self.mesh_prog));
+            } else {
+                self.draw_batch(gl, level, batch, alpha, stats);
+            }
+        };
 
         // 3. Opaque, then decals with depth bias (they sit on top of terrain).
         for b in level.batches.iter().filter(|b| b.layer == Layer::Opaque || b.layer == Layer::ColliderOnly).filter(visible) {
@@ -672,18 +753,65 @@ impl PreviewRenderer {
                 stats.batches_culled += 1;
                 continue;
             }
-            self.draw_batch(gl, level, b, 1.0, &mut stats);
+            draw_model(b, 1.0, &mut stats);
         }
         gl.enable(GL::POLYGON_OFFSET_FILL);
         gl.polygon_offset(1.0, 4.0); // reversed Z: towards the camera is larger
+        // Decal group (e.g. MeshShAlpha = "BAKED DECAL": glass, stickers) outputs an
+        // alpha and is blended over the opaque scene; scene alpha stays untouched.
+        gl.enable(GL::BLEND);
+        gl.blend_func_separate(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA, GL::ZERO, GL::ONE);
+        gl.depth_mask(false);
         for b in level.batches.iter().filter(|b| b.layer == Layer::Decal).filter(visible) {
             if aabb_visible(&planes, b.world_min, b.world_max) {
-                self.draw_batch(gl, level, b, 1.0, &mut stats);
+                draw_model(b, 1.0, &mut stats);
             }
         }
+        gl.depth_mask(true);
+        gl.disable(GL::BLEND);
         gl.disable(GL::POLYGON_OFFSET_FILL);
 
-        // 3b. Official volumetric clouds ("Cloud/Semi-opaque", before Blended).
+        // Opaque depth is final here: let the caller copy it for soft blended shaders.
+        opaque_ready(&main);
+        gl.use_program(Some(&self.mesh_prog));
+        gl.uniform_matrix4fv_with_f32_array(self.u_m_vp.as_ref(), false, &vp.to_cols_array());
+
+        // 4. Transparent, back to front per *instance* (a batch can hold far-apart
+        //    instances, e.g. OrbitEnd's huge star-field cards). Official draws go
+        //    one instance at a time; batches the official path cannot draw fall
+        //    back to the preview once per batch.
+        let mut trans: Vec<(f32, usize, u32)> = Vec::new();
+        for (bi, b) in level.batches.iter().enumerate() {
+            if b.layer != Layer::Transparent || !filter.visible(b) || b.vao.is_none() || !aabb_visible(&planes, b.world_min, b.world_max) {
+                continue;
+            }
+            for &i in &b.instances {
+                let t = &level.instances[i as usize].transform;
+                let d = (Vec3::new(t[12], t[13], t[14]) - cam.position).length_squared();
+                trans.push((d, bi, i));
+            }
+        }
+        trans.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        gl.enable(GL::BLEND);
+        gl.blend_func(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA);
+        gl.depth_mask(false);
+        let mut preview_done: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (_, bi, i) in trans {
+            let b = &level.batches[bi];
+            if let Some((calls, triangles)) = official_models(&main, b, Some(i)) {
+                stats.draw_calls += calls;
+                stats.triangles += triangles;
+                gl.use_program(Some(&self.mesh_prog));
+            } else if preview_done.insert(bi) {
+                self.draw_batch(gl, level, b, 0.85, &mut stats);
+            }
+        }
+        gl.depth_mask(true);
+        gl.disable(GL::BLEND);
+        gl.color_mask(true, true, true, true);
+        // 5. Official volumetric clouds + fog composite. Runs last so the
+        //    composite fogs everything drawn so far (the engine composites its
+        //    blended layers the same way, via u_alphaTex0/1).
         if let Some((c, t)) = official_clouds(&main) {
             stats.draw_calls += c;
             stats.triangles += t;
@@ -691,24 +819,6 @@ impl PreviewRenderer {
             gl.uniform_matrix4fv_with_f32_array(self.u_m_vp.as_ref(), false, &vp.to_cols_array());
         }
 
-        // 4. Transparent, back to front by batch centre (stable from frame to frame).
-        let mut trans: Vec<(f32, &Batch)> = level
-            .batches
-            .iter()
-            .filter(|b| b.layer == Layer::Transparent)
-            .filter(visible)
-            .filter(|b| aabb_visible(&planes, b.world_min, b.world_max))
-            .map(|b| (((b.world_min + b.world_max) * 0.5 - cam.position).length_squared(), b))
-            .collect();
-        trans.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        gl.enable(GL::BLEND);
-        gl.blend_func(GL::SRC_ALPHA, GL::ONE_MINUS_SRC_ALPHA);
-        gl.depth_mask(false);
-        for (_, b) in trans {
-            self.draw_batch(gl, level, b, 0.85, &mut stats);
-        }
-        gl.depth_mask(true);
-        gl.disable(GL::BLEND);
         gl.bind_vertex_array(None);
         stats
     }
@@ -771,6 +881,52 @@ fn transform_aabb(m: &Mat4, lo: Vec3, hi: Vec3) -> (Vec3, Vec3) {
 }
 
 impl LevelGpu {
+    /// Advance BIN motion (RotateObject / MoveObjectAlongRail) to `time` seconds,
+    /// and play the embedded skeletal clips (CPU skinning of LOD 0).
+    pub fn animate(&mut self, gl: &GL, time: f32, cam: Vec3) {
+        // Skin only meshes with an instance near the camera, at most 30 times a second.
+        let tick = (time * 30.0).floor() as i64;
+        if self.skin_tick != tick {
+            self.skin_tick = tick;
+            let mut near: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for b in &self.batches {
+                if b.vao.is_some() && self.meshes.get(&b.mesh).is_some_and(|m| m.anim.is_some()) {
+                    let d = (cam.clamp(b.world_min, b.world_max) - cam).length();
+                    if d < 250.0 {
+                        near.insert(b.mesh.as_str());
+                    }
+                }
+            }
+            for (key, gm) in &self.meshes {
+                if let (Some((pos, nrm, skin, sk)), true) = (&gm.anim, near.contains(key.as_str())) {
+                    skin_mesh(gl, gm, pos, nrm, skin, sk, time);
+                }
+            }
+        }
+        for (index, base, tracks) in &self.motion {
+            let transform = tracks.iter().fold(*base, |model, motion| motion.apply(model, time));
+            self.instances[*index].transform = transform.to_cols_array();
+            let (batch, slot) = self.instance_batch[*index];
+            if let Some(buffer) = &self.batches[batch].inst_buf {
+                gl.bind_buffer(GL::ARRAY_BUFFER, Some(buffer));
+                let matrix = js_sys::Float32Array::from(self.instances[*index].transform.as_slice());
+                gl.buffer_sub_data_with_i32_and_array_buffer_view(GL::ARRAY_BUFFER, (slot * 80) as i32, &matrix);
+            }
+        }
+        for &index in &self.animated_batches {
+            let batch = &mut self.batches[index];
+            let Some(mesh) = self.meshes.get(&batch.mesh) else { continue };
+            batch.world_min = Vec3::splat(f32::INFINITY);
+            batch.world_max = Vec3::splat(f32::NEG_INFINITY);
+            for &i in &batch.instances {
+                let model = Mat4::from_cols_array(&self.instances[i as usize].transform);
+                let (lo, hi) = transform_aabb(&model, mesh.bounds.0, mesh.bounds.1);
+                batch.world_min = batch.world_min.min(lo);
+                batch.world_max = batch.world_max.max(hi);
+            }
+        }
+    }
+
     pub fn pending_meshes(&self) -> Vec<String> {
         let mut v: Vec<String> = self.batches.iter().filter(|b| b.vao.is_none()).map(|b| b.mesh.clone()).collect();
         v.sort();
@@ -847,4 +1003,91 @@ pub fn ray_aabb(o: Vec3, d: Vec3, lo: Vec3, hi: Vec3) -> Option<f32> {
     let tmin = t0.min(t1).max_element();
     let tmax = t0.max(t1).min_element();
     (tmax >= tmin.max(0.0)).then_some(tmin.max(0.0))
+}
+
+fn trs_mat(t: &sky_formats::mesh::Trs) -> Mat4 {
+    Mat4::from_scale_rotation_translation(Vec3::from(t.s), glam::Quat::from_array(t.q), Vec3::from(t.t))
+}
+
+/// Pose the skeleton at `time` (looping, linear between frames), skin the bind
+/// vertices and upload them into the mesh's position / normal buffers.
+fn skin_mesh(gl: &GL, gm: &GpuMesh, pos: &[u8], nrm: &[u8], skin: &[u8], sk: &sky_formats::mesh::Skeleton, time: f32) {
+    let n = sk.frames.len();
+    if n == 0 {
+        return;
+    }
+    let f = (time * sk.fps).rem_euclid(n as f32);
+    let (i0, k) = (f.floor() as usize % n, f.fract());
+    let i1 = (i0 + 1) % n;
+    let nb = sk.bones.len();
+    // Clip space → mesh space correction: the reference pose times the root's
+    // inverse bind is not always identity (DawnFlagsAnim_03: a uniform ×0.62
+    // scale + rotation for every bone). Removing it makes the reference pose
+    // reproduce the bind mesh exactly; the clip then animates relative to it.
+    let fix = sk
+        .bones
+        .iter()
+        .position(|b| b.parent < 0)
+        .map(|r| (trs_mat(&sk.rest[r]) * Mat4::from_cols_array(&sk.bones[r].inv_bind)).inverse())
+        .filter(|m| m.is_finite())
+        .unwrap_or(Mat4::IDENTITY);
+    let mut global = vec![Mat4::IDENTITY; nb];
+    let mut palette = vec![Mat4::IDENTITY; nb];
+    for b in 0..nb {
+        let (a, c) = (&sk.frames[i0][b], &sk.frames[i1][b]);
+        let qa = glam::Quat::from_array(a.q);
+        let mut qc = glam::Quat::from_array(c.q);
+        if qa.dot(qc) < 0.0 {
+            qc = -qc;
+        }
+        let t = sky_formats::mesh::Trs {
+            s: (Vec3::from(a.s).lerp(Vec3::from(c.s), k)).to_array(),
+            q: qa.lerp(qc, k).normalize().to_array(),
+            t: (Vec3::from(a.t).lerp(Vec3::from(c.t), k)).to_array(),
+        };
+        let local = trs_mat(&t);
+        let p = sk.bones[b].parent;
+        global[b] = if p >= 0 && (p as usize) < b { global[p as usize] * local } else { local };
+        palette[b] = fix * global[b] * Mat4::from_cols_array(&sk.bones[b].inv_bind);
+    }
+    let vc = pos.len() / 16;
+    let mut out_p = pos.to_vec();
+    let mut out_n = nrm.to_vec();
+    for v in 0..vc {
+        let s = &skin[v * 8..v * 8 + 8];
+        let p = Vec3::new(
+            f32::from_le_bytes(pos[v * 16..v * 16 + 4].try_into().unwrap()),
+            f32::from_le_bytes(pos[v * 16 + 4..v * 16 + 8].try_into().unwrap()),
+            f32::from_le_bytes(pos[v * 16 + 8..v * 16 + 12].try_into().unwrap()),
+        );
+        let nv = Vec3::new(nrm[v * 4] as i8 as f32, nrm[v * 4 + 1] as i8 as f32, nrm[v * 4 + 2] as i8 as f32) / 127.0;
+        let (mut sp, mut sn, mut wsum) = (Vec3::ZERO, Vec3::ZERO, 0.0);
+        for j in 0..4 {
+            let w = s[4 + j] as f32 / 255.0;
+            if w <= 0.0 {
+                continue;
+            }
+            // Bone indices are 1-based (max index = bone count; verified by edge
+            // stretch on CharFishGroupAnim: 0.12 vs 1.0 for 0-based); 0 = no bone.
+            let m = if s[j] == 0 { Mat4::IDENTITY } else { palette.get(s[j] as usize - 1).copied().unwrap_or(Mat4::IDENTITY) };
+            sp += m.transform_point3(p) * w;
+            sn += m.transform_vector3(nv) * w;
+            wsum += w;
+        }
+        if wsum <= 0.0 {
+            continue;
+        }
+        let sp = sp / wsum;
+        let sn = sn.normalize_or_zero();
+        out_p[v * 16..v * 16 + 4].copy_from_slice(&sp.x.to_le_bytes());
+        out_p[v * 16 + 4..v * 16 + 8].copy_from_slice(&sp.y.to_le_bytes());
+        out_p[v * 16 + 8..v * 16 + 12].copy_from_slice(&sp.z.to_le_bytes());
+        out_n[v * 4] = (sn.x * 127.0).round() as i8 as u8;
+        out_n[v * 4 + 1] = (sn.y * 127.0).round() as i8 as u8;
+        out_n[v * 4 + 2] = (sn.z * 127.0).round() as i8 as u8;
+    }
+    gl.bind_buffer(GL::ARRAY_BUFFER, Some(&gm.bufs.0));
+    gl.buffer_data_with_u8_array(GL::ARRAY_BUFFER, &out_p, GL::DYNAMIC_DRAW);
+    gl.bind_buffer(GL::ARRAY_BUFFER, Some(&gm.bufs.1));
+    gl.buffer_data_with_u8_array(GL::ARRAY_BUFFER, &out_n, GL::DYNAMIC_DRAW);
 }

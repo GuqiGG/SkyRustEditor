@@ -248,14 +248,14 @@
      "u_sideGeoTexture": "GlacierSh"
     },
     "hsv": [
-     0.610865,
-     1.0,
-     0.7
+     0.0,
+     0.0,
+     1.0
     ],
     "color": [
-     0.45626,
-     0.13939,
-     0.0
+     1.0,
+     1.0,
+     1.0
     ],
     "base": 16,
     "confidence": "inferred"

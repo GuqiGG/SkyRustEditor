@@ -65,6 +65,18 @@ pub struct App {
     pub official_sky: Option<sky_render::sky::OfficialSky>,
     pub official_clouds: Option<sky_render::clouds::OfficialClouds>,
     pub official_tonemap: Option<sky_render::tonemap::OfficialTonemap>,
+    /// Mesh instances drawn with their official shaders.
+    pub official_models: sky_render::models::OfficialModels,
+    /// Lowercase level name → Chinese title (game string table, runtime only).
+    pub level_titles: std::collections::HashMap<String, String>,
+    /// Shoreline foam ribbons (official OceanFoamLine program).
+    pub foam: Option<sky_render::foam::FoamLines>,
+    /// Grass blades and flowers (official GrassBlade / Flower programs).
+    pub vegetation: Option<sky_render::vegetation::Vegetation>,
+    /// Draw grass and flowers (layers panel 草花 switch, persisted).
+    pub show_vegetation: bool,
+    /// Official bloom (BloomDownOld / BloomUpOld) on the HDR scene.
+    pub bloom: Option<sky_render::bloom::Bloom>,
     pub env: Option<Environment>,
     pub frame_ubo: Option<UboData>,
     pub terrain_textures: HashMap<String, web_sys::WebGlTexture>,
@@ -79,6 +91,9 @@ pub struct App {
 }
 
 thread_local! {
+    /// `?cam=` is a one-shot test hook: it must not re-pin the camera when the
+    /// user switches maps inside the same session.
+    static CAM_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub static APP: RefCell<Option<Rc<RefCell<App>>>> = const { RefCell::new(None) };
 }
 
@@ -93,6 +108,9 @@ fn screen(name: &str) {
 }
 
 pub fn start() -> Result<(), String> {
+    if let Some(m) = dom::url_param("fogdbg").and_then(|v| v.parse::<u32>().ok()) {
+        sky_render::official::FOG_DEBUG.store(m, std::sync::atomic::Ordering::Relaxed);
+    }
     let workers = (dom::window().navigator().hardware_concurrency() as usize).saturating_sub(1).clamp(1, 6);
     let pool = Pool::new(workers)?;
     let canvas: web_sys::HtmlCanvasElement = by_id("canvas").unchecked_into();
@@ -128,6 +146,12 @@ pub fn start() -> Result<(), String> {
         official_sky: None,
         official_clouds: None,
         official_tonemap: None,
+        official_models: Default::default(),
+        level_titles: Default::default(),
+        foam: None,
+        vegetation: None,
+        bloom: None,
+        show_vegetation: local_get("sky.grass").as_deref() != Some("0"),
         env: None,
         frame_ubo: None,
         terrain_textures: HashMap::new(),
@@ -278,7 +302,7 @@ async fn use_source(src: JsValue) {
     });
     let resp = pool.request_on(0, RequestBody::BuildIndex, None, Some(progress)).await;
     match resp {
-        ResponseBody::Index { index, root } => {
+        ResponseBody::Index { index, root, titles } => {
             // Tell every worker where the assets root is.
             let _ = Reflect::set(&src, &"root".into(), &root.clone().into());
             if let Err(e) = pool.set_source(&src).await {
@@ -298,6 +322,7 @@ async fn use_source(src: JsValue) {
                 let mut a = a.borrow_mut();
                 a.source = Some(src);
                 a.index = Some(*index);
+                a.level_titles = titles.into_iter().collect();
             }
             // `?level=<Name>` opens a map directly (deep link / testing).
             let wanted = web_sys::UrlSearchParams::new_with_str(&dom::window().location().search().unwrap_or_default()).ok().and_then(|p| p.get("level"));
@@ -334,6 +359,39 @@ fn region_label(r: &str) -> String {
     }
 }
 
+/// Chinese title of a level (`Dusk_PearlIsland` → 珍珠村), when known.
+pub fn level_title(name: &str) -> Option<String> {
+    app().borrow().level_titles.get(&name.to_ascii_lowercase()).cloned()
+}
+
+/// Map names shown in Chinese first (toggle in the map panel, default on).
+pub fn zh_first() -> bool {
+    local_get("sky.zhFirst").as_deref() != Some("0")
+}
+
+/// Display name: "中文" (Chinese-first mode) or "Name（中文）".
+fn level_label(name: &str) -> String {
+    match level_title(name) {
+        Some(t) if zh_first() => t,
+        Some(t) => format!("{name}（{t}）"),
+        None => name.to_string(),
+    }
+}
+
+/// (main, secondary) text for list rows.
+fn level_parts(name: &str) -> (String, Option<String>) {
+    match level_title(name) {
+        Some(t) if zh_first() => (t, Some(name.to_string())),
+        Some(t) => (name.to_string(), Some(format!("（{t}）"))),
+        None => (name.to_string(), None),
+    }
+}
+
+/// Collapsed region groups in the side map list (persisted).
+fn folded_regions() -> Vec<String> {
+    local_get("sky.foldedRegions").map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+}
+
 fn grouped_levels(filter: &str) -> Vec<(String, Vec<LevelEntry>)> {
     let a = app();
     let a = a.borrow();
@@ -341,7 +399,8 @@ fn grouped_levels(filter: &str) -> Vec<(String, Vec<LevelEntry>)> {
     let f = filter.trim().to_ascii_lowercase();
     let mut groups: Vec<(String, Vec<LevelEntry>)> = Vec::new();
     for l in &idx.levels {
-        if !f.is_empty() && !l.name.to_ascii_lowercase().contains(&f) && !region_label(&l.region).to_ascii_lowercase().contains(&f) {
+        let title = a.level_titles.get(&l.name.to_ascii_lowercase()).map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+        if !f.is_empty() && !l.name.to_ascii_lowercase().contains(&f) && !region_label(&l.region).to_ascii_lowercase().contains(&f) && !title.contains(&f) {
             continue;
         }
         match groups.iter_mut().find(|g| g.0 == l.region) {
@@ -379,7 +438,11 @@ fn render_map_list(filter: &str) {
         let grid = el("div", "map-grid");
         for l in levels {
             let b = el("button", if current.as_deref() == Some(l.dir.as_str()) { "map-item current" } else { "map-item" });
-            b.append_child(&el_text("span", "", &l.name)).unwrap();
+            let (main, sub) = level_parts(&l.name);
+            b.append_child(&el_text("span", "", &main)).unwrap();
+            if let Some(sub) = sub {
+                b.append_child(&el_text("span", "zh", &sub)).unwrap();
+            }
             b.append_child(&el_text("span", "meta", &fmt_bytes(l.bytes))).unwrap();
             let entry = l.clone();
             on(&b, "click", move |_: MouseEvent| open_level(entry.clone()));
@@ -397,7 +460,7 @@ fn render_map_list(filter: &str) {
 
 pub fn open_level(entry: LevelEntry) {
     screen("screen-editor");
-    set_text("map-switch-name", &entry.name);
+    set_text("map-switch-name", &level_label(&entry.name));
     set_text("map-switch-region", &region_label(&entry.region));
     local_set("sky.lastLevel", &entry.dir);
     let generation = {
@@ -420,6 +483,22 @@ pub fn open_level(entry: LevelEntry) {
             let gl = a.gl.clone();
             c.free(&gl);
         }
+        {
+            let m = std::mem::take(&mut a.official_models);
+            m.free(&a.gl);
+        }
+        if let Some(b) = a.bloom.take() {
+            let gl = a.gl.clone();
+            b.free(&gl);
+        }
+        if let Some(v) = a.vegetation.take() {
+            let gl = a.gl.clone();
+            v.free(&gl);
+        }
+        if let Some(f) = a.foam.take() {
+            let gl = a.gl.clone();
+            f.free(&gl);
+        }
         if let Some(t) = a.official_tonemap.take() {
             let gl = a.gl.clone();
             t.free(&gl);
@@ -435,6 +514,8 @@ pub fn open_level(entry: LevelEntry) {
         a.instance_of_object.clear();
         a.selected_object = None;
         a.load = LoadState { started: now_ms(), ..Default::default() };
+        // Default-off cutscene creatures start hidden (the game shows them only in events).
+        a.renderer.hidden_events.insert(sky_formats::level::CUTSCENE_CHARS.to_string());
         a.generation
     };
     show("viewport-msg", true);
@@ -483,8 +564,28 @@ async fn load_level(entry: LevelEntry, generation: u32) {
         let (fmin, fmax) = framing_bounds(&payload);
         a.cam.frame_level(fmin, fmax, payload.terrain.vertex_count > 0);
         // The overview shows the whole level; the first checkpoint is kept in the
-        // payload for a future "go to spawn" action (it often sits inside clouds).
-        let _ = payload.spawn;
+        // payload for the `?spawn=1` deep link (it often sits inside clouds).
+        if dom::url_param("spawn").is_some() {
+            if let Some((p, q)) = payload.spawn {
+                a.cam.start_at(glam::Vec3::from_array(p), glam::Quat::from_array(q));
+            }
+        }
+        dom::log(&format!(
+            "level framing: spawn {:?}, cam {:?} near {:.3} far {:.0}",
+            payload.spawn, a.cam.cam.position, a.cam.cam.near, a.cam.cam.far
+        ));
+        // `?cam=x,y,z` pins the camera (testing: park it at sea level). One-shot:
+        // a later in-session map switch must frame the new level normally.
+        if let Some(c) = dom::url_param("cam").filter(|_| !CAM_APPLIED.with(|f| f.replace(true))) {
+            let v: Vec<f32> = c.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            if v.len() >= 3 {
+                a.cam.cam.position = glam::Vec3::new(v[0], v[1], v[2]);
+                a.cam.cam.pitch = v.get(4).copied().unwrap_or(-0.1);
+                if let Some(&yaw) = v.get(3) {
+                    a.cam.cam.yaw = yaw;
+                }
+            }
+        }
         a.cam.set_scene_extent(level.bounds_min, level.bounds_max);
         a.instance_of_object = payload.instances.iter().enumerate().map(|(i, inst)| (inst.object, i as u32)).collect();
         a.rows = payload.objects.clone();
@@ -511,8 +612,17 @@ async fn load_level(entry: LevelEntry, generation: u32) {
             }
         }
         a.env = Some(Environment::from_payload(&payload));
+        build_markers(&payload.markers, &a.level_titles, a.index.as_ref().map(|i| i.levels.as_slice()).unwrap_or(&[]));
         if let Some(env) = &a.env {
             let amb = env.ambience(a.cam.cam.position);
+            log(&format!(
+                "env: sunColor×int {:?} sunDir {:?} exposure {} tints {:?} grassTint {:?}",
+                env.sun_color(),
+                env.sun_dir(),
+                env.exposure(),
+                env.atmosphere_inputs().tints,
+                env.tint("grassTint")
+            ));
             log(&format!(
                 "ambience: sky {:?} occl {:.3} skybox {:?} sample {:.3} (old guess {:?})",
                 amb.average_sky, amb.sky_occlusion, amb.average_skybox, amb.sample, env.average_sky()
@@ -524,10 +634,11 @@ async fn load_level(entry: LevelEntry, generation: u32) {
         a.load.failures = failures;
         a.level = Some(level);
         log(&format!(
-            "level {}: {} objects, {} instances, {} terrain verts, parsed in {:.0} ms",
+            "level {}: {} objects, {} instances ({} with BIN motion), {} terrain verts, parsed in {:.0} ms",
             payload.name,
             payload.objects.len(),
             payload.instances.len(),
+            payload.instances.iter().filter(|i| !i.motion.is_empty()).count(),
             payload.terrain.vertex_count,
             payload.parse_ms
         ));
@@ -542,12 +653,18 @@ async fn load_level(entry: LevelEntry, generation: u32) {
     let conc = (pool.len() * 6).max(8);
     let meshes = futures::stream::iter(mesh_jobs.into_iter().map(|(key, path)| {
         let pool = pool.clone();
-        async move { (key.clone(), pool.request(RequestBody::LoadMesh { key, path }).await) }
+        async move {
+            let r = pool.request_retry(|| RequestBody::LoadMesh { key: key.clone(), path: path.clone() }, 3).await;
+            (key, r)
+        }
     }))
     .buffer_unordered(conc);
     let textures = futures::stream::iter(tex_jobs.into_iter().map(|(name, path)| {
         let pool = pool.clone();
-        async move { (name.clone(), pool.request(RequestBody::LoadTexture { name, path }).await) }
+        async move {
+            let r = pool.request_retry(|| RequestBody::LoadTexture { name: name.clone(), path: path.clone() }, 3).await;
+            (name, r)
+        }
     }))
     .buffer_unordered(conc);
     let mut all = futures::stream::select(meshes, textures);
@@ -612,6 +729,15 @@ async fn load_official_terrain(generation: u32) {
         wanted.extend(sky_render::sky::OfficialSky::required_shaders());
         wanted.extend(sky_render::tonemap::OfficialTonemap::required_shaders());
         wanted.extend(sky_render::clouds::required_shaders());
+        if !p.foam_lines.is_empty() {
+            wanted.push(sky_render::foam::SHADER.to_string());
+        }
+        wanted.extend(sky_render::vegetation::required_shaders(&p.vegetation));
+        wanted.extend(sky_render::bloom::SHADERS.map(str::to_owned));
+        // Model shaders: drawn officially when their inputs fit (models.rs).
+        wanted.extend(p.instances.iter().filter(|i| i.render && !i.shader.is_empty()).map(|i| i.shader.clone()));
+        wanted.sort_unstable();
+        wanted.dedup();
         let mut jobs = Vec::new();
         for name in wanted {
             if a.programs.contains_key(&name) {
@@ -622,7 +748,29 @@ async fn load_official_terrain(generation: u32) {
                 jobs.push(RequestBody::TranslateProgram { name: name.clone(), vs: vs.clone(), fs: fs.clone(), reflection: v.reflection.clone() });
             }
         }
-        let tex_jobs: Vec<RequestBody> = official::terrain_texture_images(&a.sem, p)
+        let mut images = official::terrain_texture_images(&a.sem, p);
+        images.push("UpNormal".to_owned());
+        // Snow / ice: engine images their shaders sample implicitly.
+        if let Some(level) = a.level.as_ref() {
+            for b in &level.batches {
+                images.extend(sky_render::models::shader_images(&b.shader).iter().map(|n| (*n).to_owned()));
+            }
+        }
+        images.sort();
+        images.dedup();
+        if !p.foam_lines.is_empty() {
+            images.push(sky_render::foam::IMAGE.to_owned());
+        }
+        if !sky_render::vegetation::required_shaders(&p.vegetation).is_empty() {
+            images.push(sky_render::vegetation::WIND_TEXTURE.to_owned());
+        }
+        images.extend(p.instances.iter().filter(|i| i.render).flat_map(|i| &i.params).filter_map(|param| match &param.value {
+            sky_formats::level::ParamValue::Texture(name) if !name.is_empty() => Some(name.clone()),
+            _ => None,
+        }));
+        images.sort_unstable_by_key(|s| s.to_ascii_lowercase());
+        images.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        let tex_jobs: Vec<RequestBody> = images
             .into_iter()
             .filter_map(|image| idx.texture_path(&image).map(|path| RequestBody::LoadTexture { name: format!("@{}", image.to_ascii_lowercase()), path: path.clone() }))
             .collect();
@@ -654,6 +802,17 @@ async fn load_official_terrain(generation: u32) {
             if let Ok(tex) = sky_render::texture::upload(&gl, &caps, &t) {
                 a.terrain_textures.insert(t.name.trim_start_matches('@').to_string(), tex);
             }
+        }
+    }
+    if let Some(p) = a.payload.clone() {
+        a.foam = sky_render::foam::FoamLines::build(&gl, &p.foam_lines);
+        a.bloom = sky_render::bloom::Bloom::build(&gl, &a.programs);
+        match sky_render::vegetation::Vegetation::build(&gl, &p.vegetation, &a.programs) {
+            Ok(v) => a.vegetation = v,
+            Err(e) => log(&format!("vegetation: {e}")),
+        }
+        if let Some(l) = p.foam_lines.first() {
+            log(&format!("foam: {} lines, first rail {} pts from {:?}, width {}", p.foam_lines.len(), l.points.len(), l.points.first(), l.width));
         }
     }
     let built = {
@@ -760,6 +919,10 @@ async fn load_official_terrain(generation: u32) {
                     // The volumetric clouds replace the flat preview of the baked
                     // cloud-sea surface; it stays available in the layers panel.
                     a.renderer.layer_visible[Layer::Clouds as usize] = false;
+                    // The game has no skybox: the sky colour comes from the
+                    // atmosphere in the fog composite. The level's SkyboxCloud
+                    // meshes stay available in the layers panel.
+                    a.renderer.layer_visible[Layer::Sky as usize] = false;
                 }
                 Err(e) => a.program_errors.push(format!("clouds: {e}")),
             },
@@ -855,6 +1018,63 @@ pub fn update_load_status() {
 // ---------------------------------------------------------------- editor chrome
 
 fn wire_editor() {
+    on(&by_id("btn-markers"), "click", |_: MouseEvent| {
+        let b = by_id("btn-markers");
+        let on_ = b.get_attribute("aria-pressed").as_deref() != Some("true");
+        let _ = b.set_attribute("aria-pressed", if on_ { "true" } else { "false" });
+        let _ = by_id("markers").class_list().toggle_with_force("off", !on_);
+    });
+    // Map names: Chinese first vs English（中文）.
+    {
+        let b = by_id("btn-zh-names");
+        let _ = b.set_attribute("aria-pressed", if zh_first() { "true" } else { "false" });
+        on(&b, "click", |e: MouseEvent| {
+            e.stop_propagation();
+            local_set("sky.zhFirst", if zh_first() { "0" } else { "1" });
+            let _ = by_id("btn-zh-names").set_attribute("aria-pressed", if zh_first() { "true" } else { "false" });
+            render_side_maps();
+            let entry = app().borrow().level_entry.clone();
+            if let Some(e) = entry {
+                set_text("map-switch-name", &level_label(&e.name));
+            }
+            let a = app();
+            let a = a.borrow();
+            if let Some(p) = a.payload.as_ref() {
+                build_markers(&p.markers, &a.level_titles, a.index.as_ref().map(|i| i.levels.as_slice()).unwrap_or(&[]));
+            }
+        });
+    }
+    // Grass / flowers on-off.
+    {
+        let on_ = app().borrow().show_vegetation;
+        let _ = by_id("btn-grass").set_attribute("aria-pressed", if on_ { "true" } else { "false" });
+        on(&by_id("btn-grass"), "click", |_: MouseEvent| {
+            let on_ = {
+                let a = app();
+                let mut a = a.borrow_mut();
+                a.show_vegetation = !a.show_vegetation;
+                a.show_vegetation
+            };
+            local_set("sky.grass", if on_ { "1" } else { "0" });
+            let _ = by_id("btn-grass").set_attribute("aria-pressed", if on_ { "true" } else { "false" });
+        });
+    }
+    // Per-kind marker visibility (layers panel chips), persisted.
+    let hidden = local_get("sky.hiddenMarkers").unwrap_or_default();
+    for k in 0..6i32 {
+        let chip = by_id(&format!("mk-{k}"));
+        let off = hidden.split(',').any(|x| x == k.to_string());
+        let _ = chip.set_attribute("aria-pressed", if off { "false" } else { "true" });
+        let _ = by_id("markers").class_list().toggle_with_force(&format!("hide-k{k}"), off);
+        on(&chip, "click", move |_: MouseEvent| {
+            let chip = by_id(&format!("mk-{k}"));
+            let off = chip.get_attribute("aria-pressed").as_deref() == Some("true");
+            let _ = chip.set_attribute("aria-pressed", if off { "false" } else { "true" });
+            let _ = by_id("markers").class_list().toggle_with_force(&format!("hide-k{k}"), off);
+            let list: Vec<String> = (0..6i32).filter(|i| by_id(&format!("mk-{i}")).get_attribute("aria-pressed").as_deref() == Some("false")).map(|i| i.to_string()).collect();
+            local_set("sky.hiddenMarkers", &list.join(","));
+        });
+    }
     on(&by_id("btn-change-dir"), "click", |_: MouseEvent| screen("screen-import"));
     on(&by_id("side-maps-search"), "input", |_: web_sys::Event| render_side_maps());
     on(&by_id("side-maps-search"), "keydown", |e: KeyboardEvent| {
@@ -930,6 +1150,25 @@ fn group_label(g: &str) -> &'static str {
 fn event_label(name: &str) -> String {
     if name == sky_formats::level::CONDITIONAL_EVENT {
         return "条件触发 · 默认关闭（任务 / 剧情 / 道具）".into();
+    }
+    if name == sky_formats::level::CUTSCENE_CHARS {
+        return "过场生物（默认关闭的巨型角色）".into();
+    }
+    if name == sky_formats::level::ACTIVITY_PROPS {
+        return "活动道具（季节 / 先祖 / 节日）".into();
+    }
+    if let Some(ty) = name.strip_prefix(sky_formats::level::SEASON_PREFIX) {
+        let zh = match ty {
+            "IsInActiveSeason" => "当前季节",
+            "SeasonQuestGiver" => "季节任务",
+            "SeasonEndCompleted" => "季节结束",
+            "OnSeasonPassPurchase" => "季卡",
+            "IfLevelBundleAvailable" => "季节内容包",
+            "VisitingVendor" => "复刻先祖",
+            "ShowSeasonEnd" => "季节结束展示",
+            _ => "季节",
+        };
+        return format!("季节 · {zh}");
     }
     let n = name.to_ascii_lowercase();
     let hint = if let Some(s) = n.strip_prefix("season_") {
@@ -1068,7 +1307,7 @@ pub fn render_layers() {
     let event_counts: Vec<(String, usize)> = {
         if let Some((_, n)) = event_counts.iter().find(|e| e.0 == cond) {
             let on_ = !hidden_events.contains(cond);
-            let row = layer_row("默认关闭的物件（任务 / 剧情 / 进度）", *n, on_, false);
+            let row = layer_row("进度物件 / 光效（门、光束，默认关闭）", *n, on_, false);
             let _ = row.set_attribute("title", "关卡里 enabled=false、且不属于任何活动的物件；游戏按任务、剧情或进度打开，其中也有常驻物件（如遇境的门）");
             on(&row, "click", move |_: MouseEvent| {
                 {
@@ -1135,10 +1374,34 @@ pub fn render_side_maps() {
         (a.level_entry.as_ref().map(|l| l.dir.clone()), a.load.finished.is_none() && a.level_entry.is_some())
     };
     let mut n = 0;
+    let folded = folded_regions();
     for (region, levels) in grouped_levels(&filter) {
-        host.append_child(&el_text("div", "grp", &region_label(&region))).unwrap();
+        // Region header: click to fold/unfold (a search always shows matches).
+        let has_cur = levels.iter().any(|l| current.as_deref() == Some(l.dir.as_str()));
+        let is_folded = filter.is_empty() && folded.iter().any(|r| r == &region);
+        let head = el("button", if is_folded { "grp fold folded" } else { "grp fold" });
+        let _ = head.set_attribute("aria-expanded", if is_folded { "false" } else { "true" });
+        head.append_child(&el("span", "chev")).unwrap();
+        head.append_child(&el_text("span", "", &region_label(&region))).unwrap();
+        head.append_child(&el_text("span", if has_cur { "meta dot" } else { "meta" }, &levels.len().to_string())).unwrap();
+        let key = region.clone();
+        on(&head, "click", move |_: MouseEvent| {
+            let mut f = folded_regions();
+            match f.iter().position(|r| r == &key) {
+                Some(i) => {
+                    f.remove(i);
+                }
+                None => f.push(key.clone()),
+            }
+            local_set("sky.foldedRegions", &f.join(","));
+            render_side_maps();
+        });
+        host.append_child(&head).unwrap();
+        n += levels.len();
+        if is_folded {
+            continue;
+        }
         for l in levels {
-            n += 1;
             let is_cur = current.as_deref() == Some(l.dir.as_str());
             let cls = match (is_cur, is_cur && loading) {
                 (true, true) => "opt current loading",
@@ -1148,8 +1411,16 @@ pub fn render_side_maps() {
             let o = el("button", cls);
             let _ = o.set_attribute("role", "option");
             let _ = o.set_attribute("aria-selected", if is_cur { "true" } else { "false" });
-            o.append_child(&el_text("span", "", &l.name)).unwrap();
+            let (main, sub) = level_parts(&l.name);
+            o.append_child(&el_text("span", "", &main)).unwrap();
+            if let Some(sub) = sub {
+                o.append_child(&el_text("span", "zh", &sub)).unwrap();
+            }
             o.append_child(&el_text("span", "meta", &fmt_bytes(l.bytes))).unwrap();
+            let _ = o.set_attribute("title", &match level_title(&l.name) {
+                Some(t) => format!("{t} · {}", l.name),
+                None => l.name.clone(),
+            });
             let entry = l.clone();
             on(&o, "click", move |_: MouseEvent| {
                 if app().borrow().level_entry.as_ref().map(|c| c.dir == entry.dir).unwrap_or(false) {
@@ -1304,3 +1575,132 @@ pub fn render_inspector() {
 }
 
 use crate::dom;
+
+/// Create one floating label per point of interest (positions are updated
+/// every frame by `update_markers`).
+fn build_markers(markers: &[sky_render::payload::MapMarker], titles: &std::collections::HashMap<String, String>, levels: &[LevelEntry]) {
+    let root = by_id("markers");
+    root.set_inner_html("");
+    let en = js_sys::Reflect::get(&window(), &"skyLang".into()).ok().and_then(|v| v.as_string()).as_deref() == Some("en");
+    for (i, m) in markers.iter().enumerate() {
+        let (icon, zh, en_name) = match m.kind {
+            0 => ("S", "存档点", "Checkpoint"),
+            1 => ("→", "传送", "Portal"),
+            2 => ("◆", "神龛", "Shrine"),
+            3 => ("★", "先祖", "Spirit"),
+            4 => ("N", "NPC", "NPC"),
+            _ => ("•", "互动", "Interact"),
+        };
+        let el = document().create_element("div").unwrap();
+        el.set_class_name(&format!("marker k{}", m.kind));
+        let _ = el.set_attribute("data-i", &i.to_string());
+        let name = if en { en_name } else { zh };
+        let label = match titles.get(&m.label.to_ascii_lowercase()) {
+            Some(t) if m.kind == 1 && zh_first() => t.clone(),
+            Some(t) if m.kind == 1 => format!("{}（{t}）", m.label),
+            _ => m.label.clone(),
+        };
+        let text = if label.is_empty() { name.to_string() } else { format!("{name} · {label}") };
+        el.set_inner_html(&format!(
+            "<span class=\"ic\">{icon}</span><span class=\"nm\">{}</span><span class=\"xyz\"><span>X {:.1}</span><span>Y {:.1}</span><span>Z {:.1}</span></span>",
+            text.replace('<', "&lt;"),
+            m.pos[0],
+            m.pos[1],
+            m.pos[2]
+        ));
+        // Left-click a portal marker → open the level it leads to.
+        if m.kind == 1 && !m.label.is_empty() {
+            let target = m.label.clone();
+            let found = levels.iter().any(|l| l.name.eq_ignore_ascii_case(&target));
+            if found {
+                el.set_class_name(&format!("marker k{} go", m.kind));
+                let _ = el.set_attribute("title", if en { "Click to travel" } else { "左键传送" });
+                on(&el, "click", move |e: MouseEvent| {
+                    if e.button() != 0 {
+                        return;
+                    }
+                    e.stop_propagation();
+                    let entry = app().borrow().index.as_ref().and_then(|i| i.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&target)).cloned());
+                    if let Some(entry) = entry {
+                        open_level(entry);
+                    }
+                });
+            }
+        }
+        let _ = root.append_child(&el);
+    }
+}
+
+/// Project the markers with the current camera; hide ones behind it or far away.
+pub fn update_markers(markers: &[sky_render::payload::MapMarker], cam: &sky_render::camera::Camera, css_w: f32, css_h: f32) {
+    let root = by_id("markers");
+    if root.class_list().contains("off") {
+        return;
+    }
+    let vp = cam.view_proj_gl();
+    let kids = root.child_nodes();
+    for (i, m) in markers.iter().enumerate() {
+        let Some(el) = kids.item(i as u32) else { break };
+        let el: web_sys::HtmlElement = el.unchecked_into();
+        let w = glam::Vec3::from_array(m.pos) + glam::Vec3::new(0.0, 1.5, 0.0);
+        let c = vp * w.extend(1.0);
+        let dist = (w - cam.position).length();
+        let style = el.style();
+        if c.w <= 0.1 || dist > 600.0 {
+            let _ = style.set_property("display", "none");
+            continue;
+        }
+        let (x, y) = (c.x / c.w, c.y / c.w);
+        if x.abs() > 1.1 || y.abs() > 1.1 {
+            let _ = style.set_property("display", "none");
+            continue;
+        }
+        let sx = (x * 0.5 + 0.5) * css_w;
+        let sy = (0.5 - y * 0.5) * css_h;
+        let _ = style.set_property("display", "flex");
+        let _ = style.set_property("transform", &format!("translate({sx:.1}px, {sy:.1}px) translate(-50%, -100%)"));
+        let _ = style.set_property("opacity", &format!("{:.2}", (1.0 - dist / 600.0).clamp(0.35, 1.0)));
+    }
+}
+
+thread_local! {
+    /// Last camera text shown, last URL write time (ms), URL write pending.
+    static CAM_HUD: std::cell::RefCell<(String, f64, bool)> = std::cell::RefCell::new((String::new(), 0.0, false));
+}
+
+/// Bottom-right camera readout (X Y Z, yaw, pitch) and the `?cam=` / `?level=`
+/// URL parameters, so a copied link reopens the same view. Called only once a
+/// level is loaded (so the incoming `?cam=` is applied before it is ever
+/// rewritten). The URL is written at most every 300 ms, and the final resting
+/// view is always written (trailing write).
+pub fn update_cam_hud(cam: &sky_render::camera::Camera, level: &str) {
+    let p = cam.position;
+    let text = format!(
+        "X {:.1}  Y {:.1}  Z {:.1}  ·  朝向 {:.0}°  俯仰 {:.0}°",
+        p.x,
+        p.y,
+        p.z,
+        cam.yaw.to_degrees().rem_euclid(360.0),
+        cam.pitch.to_degrees()
+    );
+    let now = js_sys::Date::now();
+    let write = CAM_HUD.with(|h| {
+        let mut h = h.borrow_mut();
+        if h.0 != text {
+            h.0 = text.clone();
+            h.2 = true;
+            set_text("stat-cam", &text);
+        }
+        if h.2 && now - h.1 >= 300.0 {
+            h.1 = now;
+            h.2 = false;
+            true
+        } else {
+            false
+        }
+    });
+    if write {
+        let cam_param = format!("{:.2},{:.2},{:.2},{:.3},{:.3}", p.x, p.y, p.z, cam.yaw, cam.pitch);
+        dom::set_url_params(&[("level", level), ("cam", &cam_param)]);
+    }
+}

@@ -27,7 +27,7 @@ web-sys = { version = "0.3", features = [
   "Worker","WorkerOptions","WorkerType","MessageEvent","DedicatedWorkerGlobalScope","ErrorEvent",
   "File","FileList","Blob","FileSystemHandle","FileSystemHandleKind","FileSystemDirectoryHandle","FileSystemFileHandle","FileSystemGetFileOptions","FileSystemGetDirectoryOptions","FileSystemCreateWritableOptions","FileSystemWritableFileStream","StorageManager","Navigator","WorkerNavigator",
   "IdbFactory","IdbDatabase","IdbOpenDbRequest","IdbRequest","IdbTransaction","IdbTransactionMode","IdbObjectStore","IdbVersionChangeEvent",
-  "Performance","Response","Request","RequestInit","Headers","Location","Url","UrlSearchParams","ResizeObserver","ResizeObserverEntry","DomRect","MediaQueryList",
+  "Performance","Response","Request","RequestInit","Headers","Location","Url","UrlSearchParams","History","ResizeObserver","ResizeObserverEntry","DomRect","MediaQueryList",
   "WebGl2RenderingContext","WebGlContextAttributes","console","DomStringList","Storage"
 ] }
 futures = "0.3.34"

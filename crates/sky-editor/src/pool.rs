@@ -98,7 +98,19 @@ impl Pool {
         }
         let transfer = Array::of1(&bin.buffer());
         if let Err(e) = self.workers[worker].post_message_with_transfer(&env, &transfer) {
+            // The worker never got the request, so it can never answer: settle the
+            // future now instead of leaving it (and one `buffer_unordered` slot)
+            // pending forever.
             web_sys::console::error_1(&e);
+            self.in_flight.set(self.in_flight.get().saturating_sub(1));
+            if let Some(mut p) = self.pending.borrow_mut().remove(&id) {
+                if let Some(tx) = p.tx.take() {
+                    let _ = tx.send(ResponseBody::Failed(sky_core::Error::io(format!(
+                        "cannot post to worker {worker}: {}",
+                        js_sys::Error::from(e).message()
+                    ))));
+                }
+            }
         }
         rx
     }
@@ -114,6 +126,27 @@ impl Pool {
         let w = self.next_worker.get();
         self.next_worker.set((w + 1) % self.workers.len());
         self.request_on(w, body, None, None).await
+    }
+
+    /// Send to the next worker, retrying a `Failed` reply a few times. A dev
+    /// server (or a directory handle) can drop a single fetch under load; without
+    /// this, one dropped request would permanently exclude that mesh from the
+    /// level (`mesh_failures` is never retried downstream).
+    pub async fn request_retry<F>(&self, make: F, attempts: u32) -> ResponseBody
+    where
+        F: Fn() -> RequestBody,
+    {
+        let attempts = attempts.max(1);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self.request(make()).await {
+                ResponseBody::Failed(e) if attempt < attempts => {
+                    web_sys::console::warn_1(&format!("request failed, retrying ({attempt}/{}): {}", attempts - 1, e.message).into());
+                }
+                other => return other,
+            }
+        }
     }
 
     /// Give every worker the same directory source.

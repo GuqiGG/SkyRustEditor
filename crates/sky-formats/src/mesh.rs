@@ -69,6 +69,162 @@ pub struct Mesh {
     pub skinned: bool,
     /// LOD 0 first.
     pub lods: Vec<MeshLod>,
+    /// Skeleton (and embedded clip) of skinned meshes, when it could be read.
+    #[serde(default)]
+    pub skeleton: Option<Skeleton>,
+}
+
+/// One bone transform: scale, rotation quaternion (x, y, z, w), translation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
+pub struct Trs {
+    pub s: [f32; 3],
+    pub q: [f32; 4],
+    pub t: [f32; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Bone {
+    pub name: String,
+    /// Index of the parent bone, −1 for a root.
+    pub parent: i32,
+    /// Inverse bind matrix, column-major.
+    pub inv_bind: [f32; 16],
+}
+
+/// Skeleton block that follows the LOD payload of a skinned mesh:
+/// ```text
+/// u32 version (11) · char name[64] · u32 bones · u32 frames · u32 fps · u32 ? · u8 ?
+/// bones × { char name[64]; f32 inv_bind[16] (column-major); i32 parent+1 (0 = root) }
+/// bones × Trs (40 B: s[3] q[4] t[3])            — reference pose
+/// u32 csize · u32 rsize · LZ4 block → clip:
+///   u32 1 · u32 scale keys · u32 rotation keys · u32 f32 translation keys · u32 u16 translation keys · u32 ?
+///   bones × Trs                                  — base pose of the clip
+///   u32 0 · u32 frames−1 · u32 1 · f32 bounds[6] · f32 pos_min[3] · f32 pos_extent[3]
+///   bones × u8 flags (1 = scale keyed, 2 = rotation keyed, 4 = translation keyed)
+///   frames × { keyed scales × f32 s[3], keyed rotations × u16 q[4] (v/65535·2−1), keyed translations × u16 t[3] (min + u/65535·extent) }
+/// ```
+/// Verified on CharSkyRayMotherAnim (38 bones, 90 frames: 90 × (36·8 + 14·6) = 33480 B
+/// exactly; the first keyed rotations reproduce the base-pose quaternions).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Skeleton {
+    pub bones: Vec<Bone>,
+    pub rest: Vec<Trs>,
+    pub fps: f32,
+    /// Full local pose per frame (empty when the mesh has no embedded clip).
+    pub frames: Vec<Vec<Trs>>,
+    /// Bytes of the clip block left unread (0 = layout fully understood).
+    #[serde(default)]
+    pub clip_trailing: usize,
+}
+
+fn read_trs(r: &mut Reader) -> Result<Trs> {
+    let mut f = [0f32; 10];
+    for v in &mut f {
+        *v = r.f32()?;
+    }
+    Ok(Trs { s: [f[0], f[1], f[2]], q: [f[3], f[4], f[5], f[6]], t: [f[7], f[8], f[9]] })
+}
+
+fn parse_skeleton(tail: &[u8]) -> Result<Skeleton> {
+    let mut r = Reader::new(tail);
+    let _version = r.u32()?;
+    let _name = r.fixed_str(64)?;
+    let nb = r.u32()? as usize;
+    let frames_hdr = r.u32()? as usize;
+    let fps = r.u32()? as f32;
+    let _ = r.u32()?;
+    let _ = r.u8()?;
+    if nb == 0 || nb > 512 {
+        return Err(Error::invalid(format!("implausible bone count {nb}")));
+    }
+    let mut bones = Vec::with_capacity(nb);
+    for _ in 0..nb {
+        let name = r.fixed_str(64)?;
+        let mut m = [0f32; 16];
+        for v in &mut m {
+            *v = r.f32()?;
+        }
+        let parent = r.u32()? as i32 - 1;
+        bones.push(Bone { name, parent, inv_bind: m });
+    }
+    let rest = (0..nb).map(|_| read_trs(&mut r)).collect::<Result<Vec<_>>>()?;
+    let mut sk = Skeleton { bones, rest, fps: if fps > 0.0 { fps } else { 30.0 }, frames: Vec::new(), clip_trailing: 0 };
+    // Embedded clip (optional).
+    let mut trailing = 0usize;
+    let clip = (|| -> Result<Vec<Vec<Trs>>> {
+        let csize = r.u32()? as usize;
+        let rsize = r.u32()? as usize;
+        let blob = lz4::decompress_block(r.bytes(csize)?, rsize)?;
+        let mut c = Reader::new(&blob);
+        // Header: 1, scale keys, rotation keys, f32 translation keys, u16 translation keys, ?.
+        let mut hdr = [0u32; 6];
+        for h in &mut hdr {
+            *h = c.u32()?;
+        }
+        // Translations are full f32 when the clip counts f32 translation keys
+        // (AP32_Oldman_Boat_Sail, CineAncestorDuskElder: sizes match exactly).
+        let pos_f32 = hdr[3] > 0;
+        let base = (0..nb).map(|_| read_trs(&mut c)).collect::<Result<Vec<_>>>()?;
+        let _ = c.u32()?;
+        let frames = c.u32()? as usize + 1;
+        let _ = c.u32()?;
+        for _ in 0..6 {
+            c.f32()?;
+        }
+        let pmin = [c.f32()?, c.f32()?, c.f32()?];
+        let pmax = [c.f32()?, c.f32()?, c.f32()?];
+        let flags = c.bytes(nb)?.to_vec();
+        if frames == 0 || frames > 100_000 || (frames_hdr != 0 && frames != frames_hdr) {
+            return Err(Error::invalid("clip frame count"));
+        }
+        let scl: Vec<usize> = (0..nb).filter(|&b| flags[b] & 1 != 0).collect();
+        let rot: Vec<usize> = (0..nb).filter(|&b| flags[b] & 2 != 0).collect();
+        let pos: Vec<usize> = (0..nb).filter(|&b| flags[b] & 4 != 0).collect();
+        // Per frame: scale keys (3 × f32) first, then rotations, then translations
+        // (CharBirdLowAnim: 9·12 + 13·8 + 2·6 = 224 B per frame, frame 0 matches
+        // the base pose; flag 1 = scale keyed).
+        let mut out = Vec::with_capacity(frames);
+        let un = |v: u16| v as f32 / 65535.0;
+        for _ in 0..frames {
+            let mut pose = base.clone();
+            let mut read_scale = |c: &mut Reader, pose: &mut Vec<Trs>| -> Result<()> {
+                for &b in &scl {
+                    pose[b].s = [c.f32()?, c.f32()?, c.f32()?];
+                }
+                Ok(())
+            };
+            read_scale(&mut c, &mut pose)?;
+            for &b in &rot {
+                let mut q = [0f32; 4];
+                for v in &mut q {
+                    *v = un(c.u16()?) * 2.0 - 1.0;
+                }
+                let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt().max(1e-6);
+                pose[b].q = q.map(|v| v / l);
+            }
+            for &b in &pos {
+                if pos_f32 {
+                    pose[b].t = [c.f32()?, c.f32()?, c.f32()?];
+                    continue;
+                }
+                let mut t = [0f32; 3];
+                for (k, v) in t.iter_mut().enumerate() {
+                    // pos box = (min[3], extent[3]): t = min + u·extent (verified on
+                    // ray / bird / lighthorn: frame 0 reproduces the base translations).
+                    *v = pmin[k] + un(c.u16()?) * pmax[k];
+                }
+                pose[b].t = t;
+            }
+            out.push(pose);
+        }
+        trailing = blob.len().saturating_sub(c.pos());
+        Ok(out)
+    })();
+    if let Ok(f) = clip {
+        sk.frames = f;
+    }
+    sk.clip_trailing = trailing;
+    Ok(sk)
 }
 
 impl Mesh {
@@ -135,7 +291,9 @@ impl Mesh {
                 Err(e) => return Err(e),
             }
         }
-        Ok(Mesh { name, skinned, lods })
+        // The skeleton follows the (compressed) payload.
+        let skeleton = if skinned && lz == 1 { data.get(0x5A + csize..).and_then(|t| parse_skeleton(t).ok()) } else { None };
+        Ok(Mesh { name, skinned, lods, skeleton })
     }
 }
 

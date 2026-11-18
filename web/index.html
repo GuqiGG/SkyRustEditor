@@ -83,31 +83,53 @@
       <div class="brand"><svg aria-hidden="true"><use href="#i-mark"/></svg>Sky Editor</div>
       <div class="map-title"><span id="map-switch-name">—</span><span class="caption" id="map-switch-region"></span></div>
       <div class="spacer"></div>
-      <span class="caption">地形</span>
+      <span class="caption" data-en="Terrain">地形</span>
       <div class="segmented" role="group" aria-label="地形显示">
-        <button data-tview="0" aria-pressed="true">着色</button>
-        <button data-tview="1" aria-pressed="false">烘焙光</button>
-        <button data-tview="2" aria-pressed="false">材质色</button>
+        <button data-tview="0" aria-pressed="true" data-en="Shaded">着色</button>
+        <button data-tview="1" aria-pressed="false" data-en="Baked light">烘焙光</button>
+        <button data-tview="2" aria-pressed="false" data-en="Material">材质色</button>
       </div>
-      <button id="btn-change-dir" class="btn quiet">更换目录</button>
+      <button id="btn-change-dir" class="btn quiet" data-en="Change folder">更换目录</button>
+      <button id="btn-lang" class="btn quiet lang" aria-label="切换语言 / Switch language">EN</button>
     </header>
 
-    <aside class="panel left" aria-label="图层与地图">
+    <div class="left-col">
+    <aside class="panel left" id="panel-layers" aria-label="图层">
       <div class="section">
-        <div class="section-head"><span class="section-title">图层</span></div>
+        <div class="section-head"><span class="section-title" data-en="Layers">图层</span>
+          <button class="btn quiet mini" id="btn-markers" aria-pressed="true" data-en="Markers">标记</button></div>
+        <div class="mk-chips" role="group" aria-label="标签">
+          <button class="mk-chip k0" id="mk-0" aria-pressed="true" data-en="Save">存档点</button>
+          <button class="mk-chip k1" id="mk-1" aria-pressed="true" data-en="Portal">传送</button>
+          <button class="mk-chip k2" id="mk-2" aria-pressed="true" data-en="Shrine">神龛</button>
+          <button class="mk-chip k3" id="mk-3" aria-pressed="true" data-en="Spirit">先祖</button>
+          <button class="mk-chip k4" id="mk-4" aria-pressed="true" data-en="NPC">NPC</button>
+          <button class="mk-chip k5" id="mk-5" aria-pressed="true" data-en="Interact">互动</button>
+          <button class="mk-chip kg" id="btn-grass" aria-pressed="true" data-en="Grass">草花</button>
+        </div>
         <div id="layers"></div>
-      </div>
-      <div class="section grow">
-        <div class="section-head"><span class="section-title">地图</span><span class="caption" id="side-maps-count"></span></div>
-        <input id="side-maps-search" class="input" type="search" placeholder="搜索地图" aria-label="搜索地图">
-        <div class="maplist" id="side-maps" role="listbox" aria-label="切换地图"></div>
       </div>
     </aside>
 
+    <aside class="panel maps-panel" id="panel-maps" aria-label="地图">
+      <button class="section-head fold" id="maps-fold" aria-expanded="true">
+        <span class="section-title" data-en="Maps">地图</span><span class="caption" id="side-maps-count"></span><span class="chev" aria-hidden="true"></span>
+      </button>
+      <div class="fold-body" id="maps-body-side">
+        <div class="maps-tools">
+          <input id="side-maps-search" class="input" type="search" placeholder="搜索地图（中英文）" data-en-placeholder="Search maps" aria-label="搜索地图">
+          <button class="mk-chip zh-toggle" id="btn-zh-names" aria-pressed="true" title="地图名始终显示中文" data-en="中文">中文</button>
+        </div>
+        <div class="maplist" id="side-maps" role="listbox" aria-label="切换地图"></div>
+      </div>
+    </aside>
+    </div>
+
     <main class="viewport" id="viewport">
+      <div class="markers" id="markers" aria-hidden="true"></div>
       <canvas id="canvas" tabindex="0" aria-label="3D 视口。WASD 移动，按住右键转动镜头，滚轮推拉，左键选择。"></canvas>
       <div class="badge" id="render-badge" title="官方 .spv 着色器接入前，视口使用编辑器自己的预览着色（贴图 × 烘焙光）。这不是游戏画面。"><span class="dot"></span><span id="render-badge-text">预览着色 · 非官方画面</span></div>
-      <div class="hint" id="viewport-hint"><span class="kbd">W A S D</span>移动<span class="kbd">Q E</span>升降<span class="kbd">右键拖动</span>转向<span class="kbd">滚轮</span>推拉<span class="kbd">F</span>聚焦</div>
+      <div class="hint" id="viewport-hint"><span class="kbd">W A S D</span><span data-en="Move">移动</span><span class="kbd">Q E</span><span data-en="Up/down">升降</span><span class="kbd" data-en="Right-drag">右键拖动</span><span data-en="Look">转向</span><span class="kbd" data-en="Wheel">滚轮</span><span data-en="Dolly">推拉</span><span class="kbd">F</span><span data-en="Focus">聚焦</span><span class="kbd">F1</span><span data-en="Hide UI">隐藏界面</span></div>
       <div class="overlay-msg" id="viewport-msg" hidden>
         <span id="viewport-msg-text">正在加载</span>
         <div class="progress-track indeterminate"><div class="progress-fill"></div></div>
@@ -115,12 +137,13 @@
     </main>
 
     <aside class="panel right" aria-label="属性">
-      <div class="section"><div class="section-head"><span class="section-title">属性</span></div></div>
+      <div class="section"><div class="section-head"><span class="section-title" data-en="Properties">属性</span></div></div>
       <div class="inspector" id="inspector"><div class="empty">在视口中点击一个物体查看它的属性。</div></div>
     </aside>
 
     <footer class="statusbar">
       <span class="msg" id="status-msg"></span>
+      <span class="stat cam" id="stat-cam" title="摄像机位置与朝向（地址栏 ?cam= 同步）"></span>
       <span class="stat" id="stat-load"></span>
       <span class="stat" id="stat-fps"></span>
       <span class="stat" id="stat-draws"></span>
@@ -131,6 +154,7 @@
 
   <div id="popover-root"></div>
 
+  <script src="i18n.js"></script>
   <script type="module" src="boot.js"></script>
 </body>
 </html>

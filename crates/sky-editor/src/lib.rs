@@ -11,6 +11,7 @@ pub mod protocol;
 pub mod vfs;
 pub mod viewport;
 pub mod worker;
+mod vegetation;
 
 use wasm_bindgen::prelude::*;
 

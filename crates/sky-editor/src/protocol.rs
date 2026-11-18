@@ -42,7 +42,9 @@ pub enum ResponseBody {
     Ready,
     /// Intermediate progress for a request; the request stays open.
     Progress { stage: Stage, done: u32, total: u32 },
-    Index { index: Box<AssetIndex>, root: String },
+    /// `titles`: lowercase level name → localized (zh-Hans) title, when the
+    /// game's string table is reachable.
+    Index { index: Box<AssetIndex>, root: String, titles: Vec<(String, String)> },
     Level(Box<LevelPayload>),
     Mesh(Box<MeshData>),
     Texture(Box<TextureData>),

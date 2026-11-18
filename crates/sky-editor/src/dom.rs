@@ -92,6 +92,26 @@ pub fn log(s: &str) {
     web_sys::console::log_1(&s.into());
 }
 
+/// One `?key=value` from the page URL (`None` when absent).
+pub fn url_param(key: &str) -> Option<String> {
+    let search = window().location().search().ok()?;
+    web_sys::UrlSearchParams::new_with_str(&search).ok()?.get(key)
+}
+
+/// Replace URL query parameters in place (no new history entry, no reload).
+pub fn set_url_params(pairs: &[(&str, &str)]) {
+    let loc = window().location();
+    let Ok(href) = loc.href() else { return };
+    let Ok(url) = web_sys::Url::new(&href) else { return };
+    let q = url.search_params();
+    for (k, v) in pairs {
+        q.set(k, v);
+    }
+    if let Ok(h) = window().history() {
+        let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url.href()));
+    }
+}
+
 pub fn local_get(key: &str) -> Option<String> {
     window().local_storage().ok().flatten().and_then(|s| s.get_item(key).ok().flatten())
 }
