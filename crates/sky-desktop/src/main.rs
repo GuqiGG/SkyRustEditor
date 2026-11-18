@@ -15,6 +15,7 @@ use std::sync::{Arc, OnceLock};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
+use tao::platform::windows::IconExtWindows;
 use tao::window::WindowBuilder;
 use wry::http::{header, Request, Response, StatusCode};
 use wry::WebViewBuilder;
@@ -222,6 +223,7 @@ fn main() {
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title("Sky Editor")
+        .with_window_icon(tao::window::Icon::from_resource(1, None).ok())
         .with_inner_size(LogicalSize::new(1440.0, 900.0))
         .with_min_inner_size(LogicalSize::new(960.0, 600.0))
         .build(&event_loop)

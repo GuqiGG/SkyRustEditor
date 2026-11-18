@@ -125,7 +125,10 @@
      0.01678
     ],
     "base": null,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 1.0,
+    "uvScale": 0.425
    },
    "18": {
     "shader": "RockFaceSh",
@@ -144,7 +147,10 @@
      0.01678
     ],
     "base": 16,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 1.0,
+    "uvScale": 0.25
    },
    "17": {
     "shader": "RockFaceSh",
@@ -163,7 +169,10 @@
      0.0993
     ],
     "base": 16,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 0.9,
+    "uvScale": 0.45
    },
    "27": {
     "shader": "RockFaceRainSh",
@@ -182,7 +191,10 @@
      4e-05
     ],
     "base": 17,
-    "confidence": "verified"
+    "confidence": "verified",
+    "metalness": 0.0,
+    "roughness": 0.25,
+    "uvScale": 0.45
    },
    "20": {
     "shader": "RockFaceSh",
@@ -201,7 +213,10 @@
      4e-05
     ],
     "base": 16,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 0.95,
+    "uvScale": 0.25
    },
    "19": {
     "shader": "RockFaceSh",
@@ -220,7 +235,10 @@
      0.45626
     ],
     "base": 16,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 1.0,
+    "uvScale": 0.45
    },
    "21": {
     "shader": "RockFaceSh",
@@ -239,7 +257,10 @@
      0.02742
     ],
     "base": 16,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 1.0,
+    "roughness": 0.05,
+    "uvScale": 1.0
    },
    "22": {
     "shader": "RockFaceSh",
@@ -258,7 +279,10 @@
      1.0
     ],
     "base": 16,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.025,
+    "roughness": 0.05,
+    "uvScale": 0.175
    },
    "23": {
     "shader": "RockFaceSh",
@@ -277,7 +301,10 @@
      0.38762
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 0.95,
+    "uvScale": 0.5
    },
    "24": {
     "shader": "RockFaceSh",
@@ -296,7 +323,10 @@
      0.21764
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 1.0,
+    "uvScale": 0.25
    },
    "25": {
     "shader": "RockFaceSh",
@@ -315,7 +345,10 @@
      0.00891
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 0.75,
+    "uvScale": 0.15
    },
    "26": {
     "shader": "RockFaceSh",
@@ -334,7 +367,10 @@
      0.21764
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 0.95,
+    "uvScale": 0.3
    },
    "28": {
     "shader": "RockFaceSh",
@@ -353,7 +389,10 @@
      0.01678
     ],
     "base": 16,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 0.25,
+    "uvScale": 0.25
    },
    "29": {
     "shader": "RockFaceSh",
@@ -372,7 +411,10 @@
      0.00631
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 0.95,
+    "uvScale": 1.0
    },
    "30": {
     "shader": "RockFaceSh",
@@ -391,7 +433,10 @@
      0.45626
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 0.65,
+    "uvScale": 0.1
    },
    "7": {
     "shader": "RockFaceSh",
@@ -410,7 +455,10 @@
      0.13321
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 0.5,
+    "uvScale": 0.5
    },
    "5": {
     "shader": "RockFaceSh",
@@ -429,7 +477,10 @@
      0.00018
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 0.65,
+    "uvScale": 0.1
    },
    "8": {
     "shader": "RockFaceSh",
@@ -448,7 +499,10 @@
      0.02899
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 0.5,
+    "uvScale": 0.5
    },
    "32": {
     "shader": "SandSh",
@@ -467,7 +521,8 @@
      0.02846
     ],
     "base": null,
-    "confidence": "verified"
+    "confidence": "verified",
+    "uvScale": 0.25
    },
    "34": {
     "shader": "SandSh",
@@ -486,7 +541,8 @@
      0.02846
     ],
     "base": 32,
-    "confidence": "verified"
+    "confidence": "verified",
+    "uvScale": 0.25
    },
    "36": {
     "shader": "SandSh",
@@ -505,7 +561,8 @@
      0.02846
     ],
     "base": 32,
-    "confidence": "verified"
+    "confidence": "verified",
+    "uvScale": 0.25
    },
    "33": {
     "shader": "SandRainSh",
@@ -524,7 +581,9 @@
      0.13175
     ],
     "base": 32,
-    "confidence": "verified"
+    "confidence": "verified",
+    "roughness": 0.0,
+    "uvScale": 0.25
    },
    "35": {
     "shader": "SnowSh",
@@ -544,7 +603,8 @@
      0.0259
     ],
     "base": 32,
-    "confidence": "verified"
+    "confidence": "verified",
+    "uvScale": 0.25
    },
    "48": {
     "shader": "GrassSh",
@@ -564,7 +624,10 @@
      0.0154
     ],
     "base": null,
-    "confidence": "verified"
+    "confidence": "verified",
+    "metalness": 0.075,
+    "roughness": 0.8,
+    "uvScale": 1.0
    },
    "50": {
     "shader": "GrassSh",
@@ -584,7 +647,10 @@
      0.0154
     ],
     "base": 48,
-    "confidence": "verified"
+    "confidence": "verified",
+    "metalness": 0.075,
+    "roughness": 0.8,
+    "uvScale": 1.0
    },
    "49": {
     "shader": "GrassSh",
@@ -604,7 +670,10 @@
      0.03647
     ],
     "base": 48,
-    "confidence": "verified"
+    "confidence": "verified",
+    "metalness": 0.25,
+    "roughness": 0.8,
+    "uvScale": 1.0
    },
    "51": {
     "shader": "GrassSh",
@@ -624,7 +693,10 @@
      0.02161
     ],
     "base": 48,
-    "confidence": "verified"
+    "confidence": "verified",
+    "metalness": 0.075,
+    "roughness": 0.8,
+    "uvScale": 1.0
    },
    "2": {
     "shader": "RockFaceSh",
@@ -643,7 +715,10 @@
      0.0154
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 0.95,
+    "uvScale": 0.25
    },
    "3": {
     "shader": "RockFaceSh",
@@ -662,7 +737,10 @@
      0.0154
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 0.95,
+    "uvScale": 0.25
    },
    "6": {
     "shader": "RockFaceSh",
@@ -681,7 +759,10 @@
      0.0154
     ],
     "base": 3,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 0.95,
+    "uvScale": 0.25
    },
    "4": {
     "shader": "RockFaceSh",
@@ -700,7 +781,10 @@
      0.0154
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 0.95,
+    "uvScale": 0.25
    },
    "31": {
     "shader": "RockFaceSh",
@@ -719,7 +803,10 @@
      0.0154
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 0.95,
+    "uvScale": 0.25
    },
    "37": {
     "shader": "RockFaceSh",
@@ -738,7 +825,10 @@
      0.0154
     ],
     "base": 28,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.0,
+    "roughness": 0.25,
+    "uvScale": 0.25
    },
    "52": {
     "shader": "RockFaceSh",
@@ -757,7 +847,10 @@
      0.0154
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 0.95,
+    "uvScale": 0.25
    },
    "53": {
     "shader": "RockFaceSh",
@@ -776,7 +869,10 @@
      0.0154
     ],
     "base": 20,
-    "confidence": "inferred"
+    "confidence": "inferred",
+    "metalness": 0.1,
+    "roughness": 0.95,
+    "uvScale": 0.25
    }
   },
   "default": {
@@ -787,7 +883,8 @@
    },
    "confidence": "verified",
    "_why": "material 1 in the engine table"
-  }
+  },
+  "_docMaterialParams": "metalness / roughness / uvScale: per material, Sky.exe sub_140F65D00 → material struct +0x84 / +0x88 / +0x8C, uploaded as u_matMetalness / u_matRoughness / u_matUvScale by sub_140F6E850 (verified). Inherited from the base entry (sub_140F6DAB0 + sub_140F6F6E0). Conditional callbacks (e.g. material 3: black, metal 1, rough 1 via sub_140F72830) are not applied."
  },
  "frame": {
   "_doc": "PerFrameUniforms（1584 B，名字和偏移来自 .ref）。环境取包含镜头的 EnvNode，默认取体积最大的那个。",

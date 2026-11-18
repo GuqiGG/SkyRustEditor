@@ -131,7 +131,9 @@ pub fn mesh_instances(t: &Tgcl) -> Vec<MeshInstance> {
                 object: o.index,
                 name: o.obj.name.clone(),
                 resource,
-                shader: o.str("shaderName").unwrap_or("").to_string(),
+                // useCustomShader = 0: the engine draws it with the terrain
+                // material's shader (resolved by material id later); empty here.
+                shader: if o.bool("useCustomShader").unwrap_or(true) { o.str("shaderName").unwrap_or("").to_string() } else { String::new() },
                 transform: o.floats::<16>("transform").unwrap_or(IDENTITY),
                 enabled: o.bool("enabled").unwrap_or(true),
                 render: o.bool("render").unwrap_or(true),
@@ -173,7 +175,13 @@ pub fn beamo_instances(t: &Tgcl, mats: &[LevelMaterial]) -> Vec<MeshInstance> {
                 object: o.index,
                 name: o.obj.name.clone(),
                 resource: resource.to_string(),
-                shader: mat.map(|m| m.shader.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "MeshSh".into()),
+                // A LevelMaterial without useCustomShader uses the terrain material
+                // (empty here, resolved by material id later).
+                shader: match mat {
+                    Some(m) if !m.custom_shader => String::new(),
+                    Some(m) if !m.shader.is_empty() => m.shader.clone(),
+                    _ => "MeshSh".into(),
+                },
                 transform: o.floats::<16>("transform").unwrap_or(IDENTITY),
                 enabled: true,
                 render: true,

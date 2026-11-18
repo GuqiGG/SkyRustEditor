@@ -180,8 +180,8 @@ impl Composite {
 pub(crate) struct Rt {
     pub(crate) tex: WebGlTexture,
     pub(crate) fbo: WebGlFramebuffer,
-    w: i32,
-    h: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
 }
 
 impl Rt {
@@ -298,12 +298,12 @@ pub struct OfficialClouds {
     pub auto_exposure: bool,
     /// Debug: log probe pixels each measurement (URL ?probe=1).
     pub probe_log: bool,
-    /// `time` of the previous exposure measurement (None until the first one).
-    lum_time: Option<f32>,
-    /// Measurements taken so far: the first one snaps instead of easing.
-    lum_samples: u32,
     /// 64×64 RGBA16F downsample of the final HDR, mipmapped to 1×1 for readback.
     lum_tex: Option<(WebGlTexture, WebGlFramebuffer, WebGlFramebuffer)>,
+    /// Async luminance readback: pixel-pack buffer + the fence of the pending
+    /// read and the averageLum it was taken with (no CPU stall on the GPU).
+    lum_pbo: Option<web_sys::WebGlBuffer>,
+    lum_pending: Option<(web_sys::WebGlSync, f32)>,
     targets: Option<Targets>,
     size: (i32, i32),
     voxel_scales: [f32; 4],
@@ -407,9 +407,9 @@ impl OfficialClouds {
             avg_lum: 1.0,
             auto_exposure: true,
             probe_log: false,
-            lum_time: None,
-            lum_samples: 0,
             lum_tex: None,
+            lum_pbo: None,
+            lum_pending: None,
             targets: None,
             size: (0, 0),
             voxel_scales: t.voxel_scales(),
@@ -724,7 +724,10 @@ impl OfficialClouds {
         // taken as 1); xyz = bloom tint, 0 until bloom exists. The final
         // brightness is scene·w / averageLum.
         frame.set("u_averageLum", &[self.avg_lum]);
-        frame.set("u_postParams1", &[0.0, 0.0, 0.0, 0.25 * env.exposure()]);
+        // w = (1 − b) × 0.25 × exposure (sub_141445490); the bloom term
+        // b × exposure × tint is added by the bloom pass afterwards.
+        let b = crate::bloom::bloom_factor(env);
+        frame.set("u_postParams1", &[0.0, 0.0, 0.0, (1.0 - b) * 0.25 * env.exposure()]);
         // No ocean in the editor yet: keep the water plane far below everything.
         // w = sea level: FogUpsample tints everything below it by water depth
         // (shallow water shows the ground). No ocean → far below everything.
@@ -769,15 +772,48 @@ impl OfficialClouds {
         gl.bind_framebuffer(GL::DRAW_FRAMEBUFFER, None);
         // Log-average (geometric mean) luminance of a 64×64 downsample, so a
         // few very bright clouds do not darken the whole frame.
-        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(top));
-        let mut px = vec![0f32; (N * N * 4) as usize];
-        let view = unsafe { js_sys::Float32Array::view_mut_raw(px.as_mut_ptr(), px.len()) };
-        let ok = gl.read_pixels_with_opt_array_buffer_view(0, 0, N, N, GL::RGBA, GL::FLOAT, Some(&view)).is_ok();
         let _ = (tex, last);
-        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(scene_fbo));
-        if !ok {
-            return;
+        // Async readback: collect the previous request if the GPU has finished
+        // it (never wait), then queue the next one into the pixel-pack buffer.
+        const BYTES: i32 = N * N * 4 * 4;
+        if self.lum_pbo.is_none() {
+            let Some(b) = gl.create_buffer() else { return };
+            gl.bind_buffer(GL::PIXEL_PACK_BUFFER, Some(&b));
+            gl.buffer_data_with_i32(GL::PIXEL_PACK_BUFFER, BYTES, GL::STREAM_READ);
+            gl.bind_buffer(GL::PIXEL_PACK_BUFFER, None);
+            self.lum_pbo = Some(b);
         }
+        let pbo = self.lum_pbo.clone().unwrap();
+        let mut ready: Option<(Vec<f32>, f32)> = None;
+        if let Some((fence, lum_at)) = &self.lum_pending {
+            let status = gl.client_wait_sync_with_u32(fence, 0, 0);
+            if status == GL::TIMEOUT_EXPIRED || status == GL::WAIT_FAILED {
+                gl.bind_framebuffer(GL::FRAMEBUFFER, Some(scene_fbo));
+                return;
+            }
+            let mut px = vec![0f32; (N * N * 4) as usize];
+            let view = unsafe { js_sys::Float32Array::view_mut_raw(px.as_mut_ptr(), px.len()) };
+            gl.bind_buffer(GL::PIXEL_PACK_BUFFER, Some(&pbo));
+            gl.get_buffer_sub_data_with_i32_and_array_buffer_view(GL::PIXEL_PACK_BUFFER, 0, &view);
+            gl.bind_buffer(GL::PIXEL_PACK_BUFFER, None);
+            gl.delete_sync(Some(fence));
+            ready = Some((px, *lum_at));
+            self.lum_pending = None;
+        }
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(top));
+        gl.bind_buffer(GL::PIXEL_PACK_BUFFER, Some(&pbo));
+        let queued = gl.read_pixels_with_i32(0, 0, N, N, GL::RGBA, GL::FLOAT, 0).is_ok();
+        gl.bind_buffer(GL::PIXEL_PACK_BUFFER, None);
+        if queued {
+            if let Some(f) = gl.fence_sync(GL::SYNC_GPU_COMMANDS_COMPLETE, 0) {
+                self.lum_pending = Some((f, self.avg_lum));
+            }
+        }
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(scene_fbo));
+        let Some((px, lum_at)) = ready else { return };
+        // The pixels were exposed with the averageLum of their frame.
+        let current = self.avg_lum;
+        self.avg_lum = lum_at;
         // Official LumFeedback.vert (LumFeedback-13f.win.vs.spv, read with
         // spirv-cross): lum = averageLum · dot(rgb, Rec.601), clamped to
         // [1/256, 200]; weight = max(1 − |uv − ½|², 0) · lum^¼; the weighted mean
@@ -785,7 +821,7 @@ impl OfficialClouds {
         // clamped to [−8, 7.643856]; averageLum = exp2 of that. The engine takes
         // 64 hashed samples of the exposed scene; here every texel of a 64×64
         // downsample (our final HDR = scene·w/averageLum, so exposed = final/w).
-        let w = (0.25 * env.exposure()).max(1e-4);
+        let w = ((1.0 - crate::bloom::bloom_factor(env)) * 0.25 * env.exposure()).max(1e-4);
         let (mut sum_w, mut sum_l) = (0.0f64, 0.0f64);
         for y in 0..N {
             for x in 0..N {
@@ -802,6 +838,9 @@ impl OfficialClouds {
                 sum_l += wt * l.log2();
             }
         }
+        // Adapt from the current value (the read-back frame's value was only
+        // needed to undo its exposure).
+        self.avg_lum = current;
         if sum_w <= 0.0 {
             return;
         }
@@ -821,6 +860,7 @@ impl OfficialClouds {
         let next = (cur + ((sum_l / sum_w) - cur) * 0.08).clamp(-8.0, 7.643856048583984);
         if next.is_finite() {
             self.avg_lum = (2.0f64).powf(next) as f32;
+            crate::official::AVERAGE_LUM.store(self.avg_lum.to_bits(), std::sync::atomic::Ordering::Relaxed);
         }
     }
 

@@ -1,6 +1,6 @@
 //! Fly camera (Y-up). Input handling lives in the editor; this is pure math.
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec3, Vec4};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Camera {
@@ -9,6 +9,9 @@ pub struct Camera {
     pub yaw: f32,
     /// Radians; positive looks up.
     pub pitch: f32,
+    /// Radians; bank about the view direction (positive tilts the horizon
+    /// clockwise on screen, i.e. the camera rolls right).
+    pub roll: f32,
     pub fov_y: f32,
     pub near: f32,
     pub far: f32,
@@ -17,7 +20,7 @@ pub struct Camera {
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { position: Vec3::new(0.0, 50.0, 100.0), yaw: 0.0, pitch: -0.2, fov_y: 60f32.to_radians(), near: 0.25, far: 8000.0, aspect: 16.0 / 9.0 }
+        Self { position: Vec3::new(0.0, 50.0, 100.0), yaw: 0.0, pitch: -0.2, roll: 0.0, fov_y: 60f32.to_radians(), near: 0.25, far: 8000.0, aspect: 16.0 / 9.0 }
     }
 }
 
@@ -35,7 +38,9 @@ impl Camera {
         self.right().cross(self.forward())
     }
     pub fn view(&self) -> Mat4 {
-        Mat4::look_to_rh(self.position, self.forward(), Vec3::Y)
+        let f = self.forward();
+        let up = if self.roll == 0.0 { Vec3::Y } else { Quat::from_axis_angle(f, self.roll) * Vec3::Y };
+        Mat4::look_to_rh(self.position, f, up)
     }
     /// OpenGL clip space (−1..1 depth) for the editor's own passes.
     pub fn proj_gl(&self) -> Mat4 {

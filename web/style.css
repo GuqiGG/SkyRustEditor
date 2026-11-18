@@ -380,3 +380,108 @@ html, body {
 
 /* Camera readout in the status bar (tabular digits so it does not jitter). */
 .statusbar .stat.cam { font-variant-numeric: tabular-nums; color: var(--text-2, #c7cad1); white-space: nowrap; }
+
+/* Time of day (Home). */
+.time-row { display: flex; align-items: center; gap: 8px; padding: 2px 0 10px; }
+.time-row.hidden { display: none; }
+.time-row .time-title { font-size: var(--fs-caption); color: var(--text-3); flex: none; }
+.time-row input[type=range] { flex: 1; min-width: 0; accent-color: #0a84ff; }
+.time-row .time-label { font-variant-numeric: tabular-nums; font-size: var(--fs-caption); color: var(--text-1); width: 38px; text-align: right; flex: none; }
+.time-row .mk-chip { flex: none; }
+.mk-chip#time-local[aria-pressed="true"]::before { background: #0a84ff; }
+
+/* Render scale selector (top bar). */
+.render-scale { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-caption); color: var(--text-3); margin-right: 6px; }
+.render-scale select { background: rgba(255, 255, 255, 0.08); color: var(--text-1); border: 0; border-radius: 8px; padding: 3px 6px; font: inherit; cursor: pointer; }
+.fov input { width: 110px; accent-color: #0a84ff; cursor: pointer; }
+.fov-val { min-width: 34px; color: var(--text-1); font-variant-numeric: tabular-nums; }
+.render-scale select:hover { background: rgba(255, 255, 255, 0.14); }
+
+/* Walk mode toggle. */
+.btn.walk[aria-pressed="true"] { background: rgba(10, 132, 255, 0.35); color: #fff; }
+
+/* ---------------------------------------------------------------- 运镜 / camera keyframe timeline */
+.ct { position: absolute; right: var(--float-gap); bottom: calc(30px + 2 * var(--float-gap)); z-index: 12; display: flex; align-items: flex-end; gap: 10px; pointer-events: none; }
+.ct > * { pointer-events: auto; }
+.ct-toggle { width: 46px; height: 46px; flex: none; display: grid; place-items: center; border: 0; border-radius: 14px; color: #e9ecf2; cursor: pointer;
+  background: var(--glass); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); box-shadow: var(--card-shadow);
+  transition: background-color 200ms var(--ease-out), transform 200ms var(--ease-out), color 200ms var(--ease-out); }
+.ct-toggle:hover { background: rgba(32, 36, 44, 0.66); transform: translateY(-1px); }
+.ct-toggle:active { transform: scale(0.96); }
+.ct.open .ct-toggle { background: rgba(10, 132, 255, 0.85); color: #fff; }
+.ct-panel { width: 0; height: 104px; overflow: hidden; border-radius: 16px; opacity: 0; transform: translateX(16px) scaleX(0.96); transform-origin: right center;
+  background: var(--glass); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); box-shadow: var(--card-shadow);
+  transition: width 420ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms var(--ease-out), transform 420ms cubic-bezier(0.22, 1, 0.36, 1); }
+.ct.open .ct-panel { width: min(980px, calc(100vw - 272px - 46px - 6 * var(--float-gap))); opacity: 1; transform: none; }
+.ct-bar { display: flex; align-items: center; gap: 6px; padding: 10px 12px 6px; min-width: 560px; }
+.ct-btn { width: 30px; height: 30px; display: grid; place-items: center; border: 0; border-radius: 9px; background: rgba(255, 255, 255, 0.07); color: #dfe3ea; cursor: pointer; transition: background-color 150ms var(--ease-out), transform 150ms var(--ease-out); }
+.ct-btn:hover { background: rgba(255, 255, 255, 0.14); }
+.ct-btn:active { transform: scale(0.94); }
+.ct-btn:disabled { opacity: 0.35; cursor: default; }
+.ct-btn.on { background: rgba(10, 132, 255, 0.35); color: #fff; }
+.ct-btn.ct-accent { background: rgba(255, 214, 10, 0.16); color: #ffd60a; }
+.ct-btn.ct-accent:hover { background: rgba(255, 214, 10, 0.26); }
+.ct-btn.pulse { animation: ct-pulse 380ms var(--ease-out); }
+@keyframes ct-pulse { 0% { box-shadow: 0 0 0 0 rgba(255, 214, 10, 0.55); } 100% { box-shadow: 0 0 0 10px rgba(255, 214, 10, 0); } }
+.ct-time { margin-left: 6px; font-variant-numeric: tabular-nums; font-size: 12px; color: #c9ced8; white-space: nowrap; }
+.ct-sp { flex: 1; }
+.ct-dur { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #9aa0ab; }
+.ct-dur input { width: 52px; height: 26px; padding: 0 6px; border: 0; border-radius: 8px; background: rgba(255, 255, 255, 0.08); color: #eef1f6; font: inherit; font-variant-numeric: tabular-nums; text-align: right; }
+.ct-export { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; margin-left: 6px; border: 0; border-radius: 9px; background: #0a84ff; color: #fff; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; transition: filter 150ms var(--ease-out), transform 150ms var(--ease-out); }
+.ct-export:hover { filter: brightness(1.12); }
+.ct-export:active { transform: scale(0.97); }
+.ct-export:disabled { opacity: 0.4; cursor: default; filter: none; }
+.ct-track { position: relative; height: 52px; margin: 0 16px; cursor: pointer; min-width: 528px; }
+.ct-ruler { position: absolute; left: 0; right: 0; top: 4px; height: 16px; }
+.ct-tick { position: absolute; top: 0; transform: translateX(-0.5px); }
+.ct-tick i { display: block; width: 1px; height: 6px; background: rgba(255, 255, 255, 0.28); }
+.ct-tick b { position: absolute; top: 6px; left: 3px; font-size: 10px; font-weight: 500; color: #7f8692; white-space: nowrap; }
+.ct-lane { position: absolute; left: 0; right: 0; top: 26px; height: 18px; border-radius: 9px; background: rgba(255, 255, 255, 0.06); }
+.ct-fill { position: absolute; top: 7px; height: 4px; border-radius: 2px; background: rgba(255, 214, 10, 0.4); opacity: 0; transition: opacity 200ms; }
+.ct-key { position: absolute; top: 2px; width: 14px; height: 14px; margin-left: -7px; padding: 0; border: 0; background: transparent; cursor: grab; }
+.ct-key::before { content: ""; position: absolute; inset: 2px; transform: rotate(45deg); border-radius: 2.5px; background: #ffd60a; box-shadow: 0 0 0 2px rgba(16, 18, 22, 0.9); transition: transform 150ms var(--ease-out), background-color 150ms; }
+.ct-key:hover::before { transform: rotate(45deg) scale(1.2); }
+.ct-key.sel::before { background: #fff; box-shadow: 0 0 0 2px #0a84ff, 0 0 10px rgba(10, 132, 255, 0.7); }
+.ct-head { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #0a84ff; border-radius: 1px; pointer-events: none; box-shadow: 0 0 8px rgba(10, 132, 255, 0.6); }
+.ct-head::before { content: ""; position: absolute; top: -2px; left: -5px; width: 12px; height: 8px; border-radius: 3px 3px 6px 6px; background: #0a84ff; }
+.editor.ct-open .viewport .hint { opacity: 0; }
+.ct.recording { opacity: 0; pointer-events: none; }
+.editor.recording .markers { display: none; }
+@media (prefers-reduced-motion: reduce) { .ct-panel, .ct-toggle { transition: none; } }
+
+/* Export dialog */
+.ct-modal-bg { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; background: rgba(0, 0, 0, 0); transition: background-color 220ms var(--ease-out); }
+.ct-modal-bg.in { background: rgba(0, 0, 0, 0.38); }
+.ct-modal { width: min(520px, calc(100vw - 32px)); padding: 20px; border-radius: 20px; color: #eef1f6;
+  background: rgba(22, 25, 31, 0.72); -webkit-backdrop-filter: blur(28px) saturate(160%); backdrop-filter: blur(28px) saturate(160%);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.5);
+  transform: translateY(12px) scale(0.97); opacity: 0; transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms var(--ease-out); }
+.ct-modal-bg.in .ct-modal { transform: none; opacity: 1; }
+.ct-m-head { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+.ct-m-head > svg { width: 38px; height: 38px; padding: 8px; border-radius: 12px; background: rgba(10, 132, 255, 0.18); color: #4da3ff; flex: none; }
+.ct-m-title { font-size: 16px; font-weight: 650; }
+.ct-m-sub { margin-top: 2px; font-size: 12px; color: #9aa0ab; }
+.ct-m-rows { display: flex; flex-direction: column; gap: 12px; transition: opacity 200ms; }
+.ct-m-row { display: flex; align-items: center; gap: 12px; }
+.ct-m-label { width: 56px; flex: none; font-size: 12.5px; color: #aab0bb; }
+.ct-seg { flex: 1; display: flex; gap: 4px; padding: 3px; border-radius: 11px; background: rgba(255, 255, 255, 0.06); }
+.ct-seg button { flex: 1; height: 30px; border: 0; border-radius: 8px; background: transparent; color: #c9ced8; font: inherit; font-size: 12px; font-variant-numeric: tabular-nums; cursor: pointer; transition: background-color 150ms, color 150ms; white-space: nowrap; }
+.ct-seg button:hover { color: #fff; }
+.ct-seg button.on { background: rgba(255, 255, 255, 0.14); color: #fff; font-weight: 600; }
+.ct-modal.busy .ct-m-rows { opacity: 0.45; pointer-events: none; }
+.ct-m-prog { display: none; margin-top: 16px; }
+.ct-modal.busy .ct-m-prog, .ct-modal.done .ct-m-prog { display: block; }
+.ct-m-bar { height: 6px; border-radius: 3px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+.ct-m-bar i { display: block; height: 100%; background: #0a84ff; transform: scaleX(0); transform-origin: left; transition: transform 120ms linear; }
+.ct-m-prog span { display: block; margin-top: 8px; font-size: 12px; color: #aab0bb; font-variant-numeric: tabular-nums; word-break: break-all; }
+.ct-m-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.ct-m-btn { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 16px; border: 0; border-radius: 10px; background: rgba(255, 255, 255, 0.08); color: #e6e9ef; font: inherit; font-size: 13px; cursor: pointer; transition: background-color 150ms, filter 150ms; }
+.ct-m-btn:hover { background: rgba(255, 255, 255, 0.14); }
+.ct-m-btn.primary { background: #0a84ff; color: #fff; font-weight: 600; }
+.ct-m-btn.primary:hover { filter: brightness(1.1); background: #0a84ff; }
+.ct-m-btn:disabled { opacity: 0.4; cursor: default; }
+
+/* No text selection while dragging the view, timeline or panels; inputs stay editable. */
+body, .editor, .ct, .ct-modal-bg { -webkit-user-select: none; user-select: none; }
+input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-select: text; }
+.viewport canvas { -webkit-user-drag: none; touch-action: none; }

@@ -75,6 +75,13 @@ pub struct App {
     pub vegetation: Option<sky_render::vegetation::Vegetation>,
     /// Draw grass and flowers (layers panel 草花 switch, persisted).
     pub show_vegetation: bool,
+    /// Home (遇境) time of day in hours; None = follow the local clock.
+    pub time_hour: Option<f32>,
+    /// Render resolution multiplier (0.5–2.0), persisted.
+    pub render_scale: f32,
+    /// Walk mode collision (terrain + static opaque models) and character.
+    pub collision: crate::walk::CollisionWorld,
+    pub walker: Option<crate::walk::Walker>,
     /// Official bloom (BloomDownOld / BloomUpOld) on the HDR scene.
     pub bloom: Option<sky_render::bloom::Bloom>,
     pub env: Option<Environment>,
@@ -110,6 +117,9 @@ fn screen(name: &str) {
 pub fn start() -> Result<(), String> {
     if let Some(m) = dom::url_param("fogdbg").and_then(|v| v.parse::<u32>().ok()) {
         sky_render::official::FOG_DEBUG.store(m, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(b) = dom::url_param("bloom").and_then(|v| v.parse::<f32>().ok()) {
+        sky_render::bloom::BLOOM_DEBUG.store(b.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
     let workers = (dom::window().navigator().hardware_concurrency() as usize).saturating_sub(1).clamp(1, 6);
     let pool = Pool::new(workers)?;
@@ -152,6 +162,10 @@ pub fn start() -> Result<(), String> {
         vegetation: None,
         bloom: None,
         show_vegetation: local_get("sky.grass").as_deref() != Some("0"),
+        time_hour: None,
+        collision: Default::default(),
+        walker: None,
+        render_scale: local_get("sky.renderScale").and_then(|v| v.parse().ok()).filter(|v: &f32| (0.25..=2.0).contains(v)).unwrap_or(1.0),
         env: None,
         frame_ubo: None,
         terrain_textures: HashMap::new(),
@@ -584,9 +598,24 @@ async fn load_level(entry: LevelEntry, generation: u32) {
                 if let Some(&yaw) = v.get(3) {
                     a.cam.cam.yaw = yaw;
                 }
+                a.cam.cam.roll = v.get(5).copied().unwrap_or(0.0);
             }
         }
         a.cam.set_scene_extent(level.bounds_min, level.bounds_max);
+        // Walk-mode collision: baked terrain (cloud-sea chunks excluded).
+        a.collision.clear();
+        a.walker = None;
+        let _ = by_id("btn-walk").set_attribute("aria-pressed", "false");
+        {
+            let t = &payload.terrain;
+            let mut idx: Vec<u32> = Vec::new();
+            for c in t.chunks.iter().filter(|c| !c.extra) {
+                let s = c.index_start as usize;
+                let e = (s + c.index_count as usize).min(t.indices.len());
+                idx.extend_from_slice(&t.indices[s..e]);
+            }
+            a.collision.add_terrain(&t.vertices, &idx);
+        }
         a.instance_of_object = payload.instances.iter().enumerate().map(|(i, inst)| (inst.object, i as u32)).collect();
         a.rows = payload.objects.clone();
         let mut counts = [0usize; 7];
@@ -612,6 +641,16 @@ async fn load_level(entry: LevelEntry, generation: u32) {
             }
         }
         a.env = Some(Environment::from_payload(&payload));
+        // Time of day (only levels with authored time profiles, i.e. Home).
+        let has_time = payload.time_profiles.len() == 3;
+        let _ = by_id("time-row").class_list().toggle_with_force("hidden", !has_time);
+        if has_time {
+            let hour = a.time_hour.unwrap_or_else(local_hour);
+            if let Some(env) = a.env.as_mut() {
+                env.set_time(&payload.time_profiles, Some(hour));
+            }
+            show_time(hour, a.time_hour.is_none());
+        }
         build_markers(&payload.markers, &a.level_titles, a.index.as_ref().map(|i| i.levels.as_slice()).unwrap_or(&[]));
         if let Some(env) = &a.env {
             let amb = env.ambience(a.cam.cam.position);
@@ -676,12 +715,21 @@ async fn load_level(entry: LevelEntry, generation: u32) {
             let a = app();
             let mut a = a.borrow_mut();
             let gl = a.gl.clone();
-            let App { renderer, level, load, .. } = &mut *a;
+            let App { renderer, level, load, collision, .. } = &mut *a;
             let Some(level) = level.as_mut() else { return };
             match resp {
                 ResponseBody::Mesh(m) => {
                     renderer.add_mesh(&gl, level, &m);
                     load.meshes_done += 1;
+                    // Static opaque instances of this mesh collide in walk mode.
+                    for b in level.batches.iter().filter(|b| b.mesh == m.key && b.layer == sky_render::preview::Layer::Opaque) {
+                        for &i in &b.instances {
+                            let inst = &level.instances[i as usize];
+                            if inst.motion.is_empty() && m.skin.is_empty() {
+                                collision.add_mesh(&m.positions, &m.indices, &glam::Mat4::from_cols_array(&inst.transform));
+                            }
+                        }
+                    }
                 }
                 ResponseBody::Texture(t) => {
                     if let Err(e) = renderer.add_texture(&gl, level, &t) {
@@ -1059,6 +1107,27 @@ fn wire_editor() {
             let _ = by_id("btn-grass").set_attribute("aria-pressed", if on_ { "true" } else { "false" });
         });
     }
+    on(&by_id("btn-walk"), "click", |_: MouseEvent| toggle_walk());
+    update_qe_hint(app().borrow().cam.qe_rotate);
+    // Render scale (top bar).
+    {
+        let sel: web_sys::HtmlSelectElement = by_id("render-scale").unchecked_into();
+        let cur = app().borrow().render_scale;
+        sel.set_value(&format!("{}", (cur * 100.0).round() as i32));
+        on(&sel, "change", |_: web_sys::Event| {
+            let sel: web_sys::HtmlSelectElement = by_id("render-scale").unchecked_into();
+            let pct: f32 = sel.value().parse().unwrap_or(100.0);
+            let s = (pct / 100.0).clamp(0.25, 2.0);
+            app().borrow_mut().render_scale = s;
+            local_set("sky.renderScale", &s.to_string());
+        });
+    }
+    // Time of day (Home): slider = manual hour, 本地时间 = follow the clock.
+    on(&by_id("time-slider"), "input", |_: web_sys::Event| {
+        let v: f32 = input("time-slider").value().parse().unwrap_or(12.0);
+        apply_time(Some(v));
+    });
+    on(&by_id("time-local"), "click", |_: MouseEvent| apply_time(None));
     // Per-kind marker visibility (layers panel chips), persisted.
     let hidden = local_get("sky.hiddenMarkers").unwrap_or_default();
     for k in 0..6i32 {
@@ -1682,7 +1751,7 @@ pub fn update_cam_hud(cam: &sky_render::camera::Camera, level: &str) {
         p.z,
         cam.yaw.to_degrees().rem_euclid(360.0),
         cam.pitch.to_degrees()
-    );
+    ) + &if cam.roll.abs() > 0.004 { format!("  倾斜 {:.0}°", cam.roll.to_degrees()) } else { String::new() };
     let now = js_sys::Date::now();
     let write = CAM_HUD.with(|h| {
         let mut h = h.borrow_mut();
@@ -1700,7 +1769,87 @@ pub fn update_cam_hud(cam: &sky_render::camera::Camera, level: &str) {
         }
     });
     if write {
-        let cam_param = format!("{:.2},{:.2},{:.2},{:.3},{:.3}", p.x, p.y, p.z, cam.yaw, cam.pitch);
+        let mut cam_param = format!("{:.2},{:.2},{:.2},{:.3},{:.3}", p.x, p.y, p.z, cam.yaw, cam.pitch);
+        if cam.roll.abs() > 1e-4 {
+            cam_param += &format!(",{:.3}", cam.roll);
+        }
         dom::set_url_params(&[("level", level), ("cam", &cam_param)]);
+    }
+}
+
+/// Local clock as fractional hours (the game drives Home with OnLocalTime).
+fn local_hour() -> f32 {
+    let d = js_sys::Date::new_0();
+    d.get_hours() as f32 + d.get_minutes() as f32 / 60.0
+}
+
+fn show_time(hour: f32, local: bool) {
+    let h = hour.rem_euclid(24.0);
+    set_text("time-label", &format!("{:02}:{:02}", h as u32, ((h.fract()) * 60.0) as u32));
+    let slider = input("time-slider");
+    slider.set_value(&format!("{h:.2}"));
+    let _ = by_id("time-local").set_attribute("aria-pressed", if local { "true" } else { "false" });
+}
+
+/// Apply a time of day (None = local clock) to the current level's environment.
+pub fn apply_time(hour: Option<f32>) {
+    let a = app();
+    let mut a = a.borrow_mut();
+    a.time_hour = hour;
+    let h = hour.unwrap_or_else(local_hour);
+    let App { env, payload, .. } = &mut *a;
+    if let (Some(env), Some(p)) = (env.as_mut(), payload.as_ref()) {
+        if p.time_profiles.len() == 3 {
+            env.set_time(&p.time_profiles, Some(h));
+        }
+    }
+    drop(a);
+    show_time(h, hour.is_none());
+}
+
+/// 真实模式 on/off (button / G): drop a character at the camera position.
+pub fn toggle_walk() {
+    let on_ = {
+        let a = app();
+        let mut a = a.borrow_mut();
+        if a.walker.is_some() {
+            a.walker = None;
+            false
+        } else {
+            let eye = a.cam.cam.position;
+            let spawn = a.payload.as_ref().and_then(|p| p.spawn.map(|s| glam::Vec3::from(s.0)));
+            let w = crate::walk::Walker::spawn(&a.collision, eye, spawn);
+            a.walker = Some(w);
+            true
+        }
+    };
+    let _ = by_id("btn-walk").set_attribute("aria-pressed", if on_ { "true" } else { "false" });
+    let n = app().borrow().collision.triangle_count();
+    set_text("status-msg", &if on_ { format!("真实模式：WASD 走，Shift 跑，空格跳，G 退出（碰撞三角形 {n}）") } else { "已退出真实模式".to_string() });
+}
+
+/// T: Q/E turn the view ↔ Q/E move down/up (persisted).
+pub fn toggle_qe() {
+    let rotate = {
+        let a = app();
+        let mut a = a.borrow_mut();
+        a.cam.qe_rotate = !a.cam.qe_rotate;
+        a.cam.qe_rotate
+    };
+    local_set("sky.qeRotate", if rotate { "1" } else { "0" });
+    update_qe_hint(rotate);
+    set_text("status-msg", if rotate { "Q / E：倾斜镜头，R 回正（T 切换为升降）" } else { "Q / E：升降（T 切换为倾斜镜头）" });
+}
+
+/// R: level the camera (clear the Q/E tilt).
+pub fn level_roll() {
+    app().borrow_mut().cam.cam.roll = 0.0;
+    set_text("status-msg", "镜头已回正");
+}
+
+pub fn update_qe_hint(rotate: bool) {
+    if let Some(el) = dom::document().get_element_by_id("hint-qe") {
+        el.set_text_content(Some(if rotate { "倾斜" } else { "升降" }));
+        let _ = el.set_attribute("data-en", if rotate { "Tilt" } else { "Up/down" });
     }
 }

@@ -5,6 +5,14 @@
 
 ## 目录（最近）
 
+- 2026-11-18 18:45 相机 FOV 滑块
+- 2026-11-18 18:30 exe 图标：左上角星标
+- 2026-11-18 18:10 Q/E 改为倾斜镜头 + 逐帧导出（修 60fps 卡顿）
+- 2026-11-18 16:00 沿轨道转向的物件倒着走：模型朝向是 −Z（已修）
+- 2026-11-18 15:30 泛光按游戏重写 + 地形材质参数
+- 2026-11-18 14:40 暴风眼等地图大量模型无材质：地形材质模型（已修）
+- 2026-11-18 14:10 遇境时间变化 + 渲染倍率 + 性能
+- 2026-11-18 13:20 受光表面发白的根因：u_pointLight 少除 1000（已修）
 - 2026-11-18 12:50 状态栏摄像机读数 + 地址栏同步视角
 - 2026-11-18 12:20 简易雾 cheapFog（墓土发白的原因）
 - 2026-11-18 01:30 AO 调查 + 小农舍发白（未解决）
@@ -40,6 +48,81 @@
 - …… 共 58 节
 
 ---
+
+# 2026-11-18 18:45 相机 FOV 滑块
+
+- 顶栏新增 FOV 滑块（10°–140°，拖动实时生效，双击回 60°，localStorage `sky.fov`）；wasm `cam_fov_get/set`。
+- 运镜关键帧加入第 7 通道 FOV（平滑插值，可做推拉变焦）；旧关键帧按 60° 补齐。
+
+# 2026-11-18 18:30 exe 图标：左上角星标
+
+- 图标沿用界面左上角的四角星（`#i-mark`），深色圆角底 + 浅色星：`crates/sky-desktop/icon/`（star.svg / sky.ico 16–256 / sky.rc）。
+- build.rs 用 Windows SDK 的 rc.exe 编译 .res 并链接（找不到 SDK 时警告并跳过）；窗口/任务栏图标用 `Icon::from_resource(1)`。
+
+# 2026-11-18 18:10 Q/E 改为倾斜镜头 + 逐帧导出（修 60fps 卡顿）
+
+- Q / E 改为**倾斜（滚转）**镜头：绕视线方向旋转，约 45°/s（Shift ×2），Q 向左倾、E 向右倾；**R 回正**；T 仍切换「倾斜 / 升降」。`Camera` 新增 `roll`，`view()` 用绕 forward 旋转后的上方向做 look_to；右键拖动按屏幕方向换算（倾斜时向右拖仍向画面右边转）。状态栏显示「倾斜 N°」，地址栏 `?cam=` 第 6 个数为倾斜（为 0 时省略）。
+- 运镜关键帧加入第 6 个通道 roll（同样 Hermite 平滑、角度展开）；旧关键帧自动补 0。
+- 导出卡顿原因（ffprobe 实测用户文件）：3840×2118 实时录制只能跑约 32 fps，帧间隔 19–33 ms、最长 183 ms；而镜头按墙钟时间走，掉的帧就成了跳变。
+- 新导出（WebCodecs 可用时）：**逐帧渲染**——时间轴和场景时钟（水、云、动画）每帧精确前进 1/fps，等编辑器自己的 rAF 画完这一帧再抓取，送入 H.264 `VideoEncoder`（时间戳 i/fps，2 秒一个关键帧），最后由 `camtrack.js` 里自写的极简 MP4 封装（ftyp/mdat/moov，co64）输出。渲染慢只会让导出变慢，不会掉帧。不支持 WebCodecs 时退回旧的实时录制。
+- Rust 新增 `clock_now` / `clock_fix`（`viewport::FIXED_CLOCK`）固定场景时钟。
+- 保存：支持「另存为」对话框时（Chrome / WebView2）先让用户选位置；否则下载到「下载」文件夹，完成提示里写明位置。
+- 验证（内置浏览器）：烛光空间 2 秒、60 fps 导出 → 时长 2.0167 s（121 帧）、可解码、各时间点画面随镜头移动与倾斜变化。
+
+# 2026-11-18 17:50 Q/E 转向（T 切换）+ 关闭文字选择
+
+- Q / E 默认左右转动镜头（约 90°/s，Shift ×2），T 在「转向」与「升降」之间切换，localStorage `sky.qeRotate`；左下角提示同步显示当前模式。真实模式下 Q/E 同样转身。代码：`CameraCtl::qe_rotate` / `turn()`（viewport.rs），`app::toggle_qe()`。
+- 关闭页面文字选择（body / .editor / 时间轴 / 导出弹窗 `user-select: none`，输入框除外），拖动视口或面板不再选中文字。
+
+# 2026-11-18 17:30 运镜：关键帧时间轴 + 平滑插值 + 视频导出
+
+- 入口：视口右下角、底栏上方的圆角方形磨砂按钮（相机 SVG 图标）；点开后关键帧时间轴以宽度 + 透明度动画向左展开（cubic-bezier(0.22,1,0.36,1)，420 ms），展开时左下角按键提示淡出。
+- 操作：I 或 ◆＋ 在播放头处添加关键帧（同一时刻已有则覆盖），之后播放头自动后移 1 秒；点选 / 拖动菱形改时间；Delete 删除；P 或播放键播放 / 暂停（播放头已过最后一帧时从头播放）；循环开关；时长输入框（改时长会按比例拉伸关键帧）；点击 / 拖动轨道拖播放头预览。关键帧按关卡存 localStorage `sky.camtrack.<关卡>`。
+- 平滑：x / y / z / 朝向 / 俯仰各自做三次 Hermite 样条，切线按时间做中心差分（关键帧处速度连续，不卡顿），首尾切线为 0（缓入缓出）；角度先展开再插值（总走短路）。
+- 导出：磨砂弹窗，可选分辨率倍率 1× / 1.5× / 2×（临时切换渲染倍率）、30 / 60 fps、画质 16 / 40 / 80 Mbps；用 `canvas.captureStream` + `MediaRecorder` 实时录制（优先 MP4 / H.264，退回 WebM VP9/VP8），录制时隐藏全部界面和地图标签，进度条，可中途停止，完成后自动下载 `Sky_<关卡>_<时间>.mp4`。
+- 代码：`web/camtrack.js`（界面、样条、播放、导出）；Rust 只暴露 `cam_get` / `cam_set` / `level_name`（lib.rs）和 `CameraCtl::place`；boot.js 挂到 `window.skyCam`；样式在 style.css 末尾 `.ct-*`。
+- 验证：内置浏览器中展开、添加 3 个关键帧、播放、刷新后关键帧保留、导出弹窗显示正常（检测到 MP4 支持）。实际录制下载未在测试中执行。
+
+# 2026-11-18 16:40 源码整理 + 真实模式（重力 / 碰撞行走）
+
+- 整理：清掉全部编译警告（未用的工作区依赖 sky-scene、sky-tools 的 serde_json、两处多余 mut、clouds.rs 未读字段 lum_time / lum_samples）。
+- 真实模式（`crates/sky-editor/src/walk.rs`）：顶栏「真实模式」或快捷键 G。碰撞 = 烘焙地形（不含云海块）+ 静态不透明模型（无 BIN 运动、无蒙皮），按 4 m XZ 网格分桶，射线用 Möller–Trumbore。角色半径 0.35、高 1.6、眼高 1.5；重力 20、最大下落 50 m/s；WASD 5 m/s、Shift 9 m/s、空格跳 7 m/s；可跨 0.5 m 台阶，法线 y < 0.6 的坡站不住会下滑；膝 / 腰 / 头三条射线挡墙并沿墙滑动。开启时放到镜头正下方地面，没有地面则放到关卡出生点。验证：蝴蝶原野落地后按 W 稳定前进。
+
+# 2026-11-18 16:00 沿轨道转向的物件倒着走：模型朝向是 −Z（已修）
+
+- 用户反馈蓝鸟戏院的鸟（CharBirdDawnAnim）倒着飞。新命令 `sky-tools birdpath <dir> <mesh> [头部骨骼名]`：逐帧算根骨骼与头部骨骼的模型空间位置。结果：该鸟的动画根骨骼只在原地上下起伏（无水平位移），在场景中的移动来自 BIN MoveObjectAlongRail；头部骨骼 M_head 在胸部 M_chest 的 −Z 方向（headdir ≈ (0, 0.25, −0.97)）。
+- 原因：`sky-render/src/motion.rs` 轨道朝向把切线对到模型 +Z。修复：朝向基改为 `Mat3::from_cols(-right, up, -forward)`（绕 Y 转 180°，不镜像），前进方向对到 −Z。影响所有 orientationUpdate 开启的沿轨道物件。
+- 已排除：贴图上传与模型 UV 均未翻转，UV 滚动类（BirdStripCurve 等）方向不受影响。
+
+# 2026-11-18 15:30 泛光按游戏重写 + 地形材质的金属度 / 粗糙度 / UV 缩放
+
+- **泛光**（`bloom.rs` 重写，取代朋友版的单级 + 自定强度）：渲染图 sub_141433AE0 的 "BloomOld"：rtBloom（½）+ rtBloomChain_1..7（¼…1/256），7 次 BloomDownOld；放大从第 6 级到第 0 级，BloomUpOld 采样下一级、以输出 alpha = u_mix 混合（SRC_ALPHA/ONE_MINUS_SRC_ALPHA）；u_mix(0) = 1，u_mix(i) = 1 − 1/(1+k+…+k^(7−i))，k = 0.75（dword_142266F74）；u_scalar = 5.5（unk_142266F58）；最大级数 7（dword_142266F54）。CompositeHDR：最终 = 泛光 × u_postParams1.xyz + 解码画面 × u_postParams1.w；sub_141445490：b = 设置+0x20 × 大气+0x22C × 0.5（dword_142266F5C）+ 大气+0x230，xyz = b × 曝光 × (2.2, 2.0, 1.8)（xmmword_141F2E6D0），w = (1 − b) × 0.25（qword_141DE64D0）× 曝光。实现：b ≈ bloomIntensity × 0.5 + bloomOverbright（设置项取 1）；CompositeHDR 的 w 乘 (1 − b)；泛光链在合成后对线性画面执行，最后用常量混合系数 xyz / w 加回（线性等价）；最终一步用 BloomUpOld 以 u_scalar = 2.7（4+2+2+1 权重 × 0.3）做单位放大。自动曝光换算 w 同步乘 (1 − b)。去掉朋友版无依据的 0.12 上限。调试：`?bloom=0.7` 强制 b。
+- **地形材质参数**：sub_140F65D00 每个材质结构 +0x84 金属度、+0x88 粗糙度、+0x8C UV 缩放（由 sub_140F6E850 作为 u_matMetalness / u_matRoughness / u_matUvScale 上传）。脚本解析整张表（含 sub_140F6DAB0 + sub_140F6F6E0 的继承），写入 semantics.json 每个材质的 metalness / roughness / uvScale（35 个）。例：21 Gold 金属 1 / 粗糙 0.05；22 Glacier 粗糙 0.05；28 CliffWet 粗糙 0.25；3 号继承 20（0.1 / 0.95）。`official::material_surface()` 供地形与地形材质模型使用。条件回调（3 号 sub_140F72830：纯黑、金属 1、粗糙 1，可能是夜行的镜面路）的触发条件未逆，未套用。
+- 夜行：泛光链生效（?bloom=0.7 时门与星星明显光晕）；按游戏数据 b = 0.2×0.5 = 0.1，光晕较克制。门（Portal）与镜面路仍待做。
+
+# 2026-11-18 14:40 暴风眼等地图大量模型无材质：地形材质模型（已修）
+
+- 现象：暴风之门（StormStart）大片岩石灰白无材质。该图 548 个 Beamo + 331 个 LevelMesh；无材质的是 `Mesh` 着色器、贴图参数全空的实例（StormBrokenGround*、StormRock*、SharpRock、RocksIStoleFromJourney…）。
+- 原因：它们引用的 LevelMaterial 没勾 useCustomShader（Cliff 16 / CliffWet 28 / CliffDamaged 18 / Gold 21，shaderName 只是占位的 "Mesh"）。引擎此时按材质编号用地形材质表的着色器的 Mesh 变体（RockFaceSh → RockFaceShMesh，官方着色器，PerObject：u_model、u_matColor、u_matUvScale、u_matMetalness、u_matRoughness、u_reflected；采样器 u_topGeoTexture、u_sideGeoTexture），贴图与颜色也取地形材质表。显式写 RockFaceShMesh 的 SpRock* 也是参数为空、由材质编号补全。
+- 实现：`level.rs` 中 LevelMesh `useCustomShader = 0`、Beamo 的 LevelMaterial 非自定义 → 着色器置空；worker `terrain_mesh_materials()` 把空着色器解析为 `shader_for_material(id) + "Mesh"`，并为这些实例（以及无贴图参数的 *ShMesh）注入材质参数：地形表贴图、u_matColor（`material_color`：优先关卡非自定义 LevelMaterial 的非白底色，否则表内颜色）、u_matUvScale / Metalness / Roughness（semantics perObject）。模型渲染器无需改动（按参数绑贴图、填 PerObject）。
+- 验证：StormStart 原坐标岩石出现深青色岩石质感与明暗；Dawn / SunsetVillage 正常加载无报错。
+
+# 2026-11-18 14:10 遇境时间变化 + 渲染倍率 + 性能（骨骼动画剔除、自动曝光异步读回）
+
+- **遇境时间**：worker 已取出遇境的夜/昼/黄昏 EnvNode（BstNode_405405778 夜：sunToMoon 0.95、天色近黑；405405781 昼：太阳 45°；405405780 黄昏：太阳 0.5°、sunInt 3）。原 `set_time` 把时间写进基础环境，又被遇境自己启用的环境体积整个覆盖 → 时间无效；现在时间配置在体积混合之后覆盖。时段按关卡 OnLocalTime 触发（5:00 白天、21:00 夜晚）：0–5 夜、5–6 夜→昼、6–17 昼、17–18 昼→黄昏、18–20 黄昏、20–21 黄昏→夜、21–24 夜（1 小时过渡为推断）。图层面板「时间」滑块 + 「本地时间」（默认跟随电脑时间）；只在有时间配置的地图显示。验证：3:00 夜、12:00 昼、19:00 黄昏。
+- **渲染倍率**：顶栏「渲染 50/75/100/150/200%」，画布内部分辨率 = 显示尺寸 × DPR × 倍率（上限 8192），浏览器缩放到元素大小显示（200% ≈ 2×2 超采样）。localStorage `sky.renderScale`。
+- **骨骼动画**（`preview.rs animate`）：只给画面内（视锥剔除，包围盒外扩 25%）且 250 m 内的蒙皮模型重新蒙皮；按距离降频：<60 m 30 Hz、<150 m 15 Hz、其余 8 Hz（`skin_last` 记录每个网格上次蒙皮时间）。
+- **自动曝光**：`measure_luminance` 改为 PIXEL_PACK_BUFFER + fenceSync 异步读回，`clientWaitSync(…, 0)` 未完成就跳过，不再每帧阻塞 CPU；换算用请求那帧的 averageLum，适应从当前值出发。
+- 遇境云巢传送门（#972 Portal，name_mainstreet，portalType 12，贴图 PortalAP，默认禁用）：我们还没渲染 Portal 类对象（官方 Portal / PortalGeo 着色器，引擎在 CPU 端生成门面网格，参数 u_uCenter / u_vCenter / u_glowIntensity / u_lumScale / u_seed …），待逆向；`enable_nest_home_choice` 功能开关只决定家园传送去向，与门无关。
+
+# 2026-11-18 13:20 受光表面发白的根因：u_pointLight 少除 1000（已修）
+
+- MeshSh 顶点着色器：`v_light0.xyz = (light0.rgb²/light0.a) × mix(u_averageSkyColor, u_sunColor, light1.x)`，`v_light0.w = light1.w × 2^(255·light1.z − 128)`（烘焙点光源系数）；片元着色器环境项用 `v_light0.xyz + u_pointLight × v_light0.w`（PerFrame 成员 _m70 = u_pointLight）。
+- 引擎 sub_141937560：`u_pointLight`（大气对象 +0x69440）= pointColor(+0x2A0) × pointIntensity(+0x2B0，× dword_1423D1A1C = 1.0) **/ 1000（dword_141DD9FF8）**。我们一直没除 1000 → 带点光源烘焙的模型/地形亮了 1000 倍：小农舍发白、珍珠岛整岛发白都是它。
+- 修复：`Environment::point_light()` 除以 1000。结果：星空画廊·城市小农舍恢复棕色墙、深色屋顶和明暗；珍珠岛恢复深蓝雾夜景，灯塔光束、发光海岸线、亮灯窗户可见。
+- 同时按引擎改了 `u_probeExposure` = max(averageLum × 10, 1e-4)（+0x69A24，dword_141DCC7C0 = 10、dword_141DCC560 = 1e-4），由自动曝光每次测量后发布（`official::AVERAGE_LUM`）。MeshSh 里探针项与 v_probeAmb 相乘后会抵消，对它影响不大，但对其他着色器是正确值。
+- u_sunAccess（+0x699A4 / +0x699A8）：y 分量由太阳高度计算（常数 −600、1200、9e8、30000、−0.5、1.5），尚未移植。
+- IDA：会话会被服务回收，`idb_open` 重新打开后用新的会话 id（scratchpad/db.txt）。get_int 浮点要用 `u32` 读再转换。
 
 # 2026-11-18 12:50 状态栏摄像机读数 + 地址栏同步视角
 

@@ -29,6 +29,16 @@ pub fn semantics() -> Value {
     serde_json::from_str(SEMANTICS).expect("data/semantics.json is valid JSON")
 }
 
+/// Current auto-exposure `averageLum` (bits of an f32), published by the
+/// cloud/post chain each measurement; `u_probeExposure` derives from it.
+pub static AVERAGE_LUM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+/// `u_probeExposure` = max(averageLum × 10, 1e-4) (Sky.exe sub_141937560).
+pub fn probe_exposure() -> f32 {
+    let lum = f32::from_bits(AVERAGE_LUM.load(std::sync::atomic::Ordering::Relaxed));
+    (lum * 10.0).max(1e-4)
+}
+
 pub const SLOT_STRIDE: u32 = 8;
 /// Debug mode for FogUpsample term inspection (see GlProgram::build).
 /// SetEnvDefault registry defaults of the five atmosphere tints (Tool_DefaultValue).
@@ -287,7 +297,7 @@ impl Environment {
         volumes.sort_by_key(|v| v.3);
         Environment { fields: base.clone(), base, volumes, camera: None, time_fields: BTreeMap::new(), ambience_cache: std::cell::Cell::new(None) }
     }
-    fn v(&self, k: &str, n: usize, default: &[f32]) -> Vec<f32> {
+    pub(crate) fn v(&self, k: &str, n: usize, default: &[f32]) -> Vec<f32> {
         self.fields.get(k).filter(|v| v.len() >= n).map(|v| v[..n].to_vec()).unwrap_or_else(|| default.to_vec())
     }
     /// Sun direction, using the exact formula the official `SkyDomeFade`
@@ -313,7 +323,7 @@ impl Environment {
     }
     /// EnvNode `bloomIntensity` (official BloomDownOld/BloomUpOld strength).
     pub fn bloom_intensity(&self) -> f32 {
-        self.v("bloomIntensity", 1, &[0.0])[0].clamp(0.0, 0.12)
+        self.v("bloomIntensity", 1, &[0.0])[0].clamp(0.0, 1.0)
     }
     /// EnvNode `cheapFogEnabled` (ambience +0x120): the level uses the simple
     /// fog (FogUpsampleCheap / FogUpsampleCheapHalf, u_cheapFog*).
@@ -343,9 +353,12 @@ impl Environment {
         let c = self.v("sunColor", 3, &[1.0, 1.0, 1.0]);
         Vec3::new(c[0], c[1], c[2]) * self.v("sunInt", 1, &[1.0])[0]
     }
+    /// `u_pointLight` (ambience +0x69440, sub_141937560): pointColor (+0x2A0)
+    /// × pointIntensity (+0x2B0, × dword_1423D1A1C = 1) / 1000 (dword_141DD9FF8).
+    /// It scales the point light baked into LOD0/GEO0 light (v_light0.w).
     pub fn point_light(&self) -> Vec3 {
         let c = self.v("pointColor", 3, &[0.0, 0.0, 0.0]);
-        Vec3::new(c[0], c[1], c[2]) * self.v("pointIntensity", 1, &[0.0])[0]
+        Vec3::new(c[0], c[1], c[2]) * self.v("pointIntensity", 1, &[0.0])[0] / 1000.0
     }
     /// Re-evaluate the environment for a camera position: start from the
     /// default environment and blend every enabled EnvNode volume that contains
@@ -361,13 +374,18 @@ impl Environment {
         self.time_fields.clear();
         self.camera = None;
         let ([night, day, sunset], Some(hour)) = (profiles, hour) else { return };
+        // Home's OnLocalTime triggers switch day on at 5:00 and night on at 21:00;
+        // sunset sits between. Hold each profile, with a one-hour blend at each
+        // switch (blend length inferred, the switch hours are the level's).
         let hour = hour.rem_euclid(24.0);
-        let (from, to, t) = if hour < 12.0 {
-            (night, day, hour / 12.0)
-        } else if hour < 18.0 {
-            (day, sunset, (hour - 12.0) / 6.0)
-        } else {
-            (sunset, night, (hour - 18.0) / 6.0)
+        let (from, to, t) = match hour {
+            h if h < 5.0 => (night, night, 0.0),
+            h if h < 6.0 => (night, day, h - 5.0),
+            h if h < 17.0 => (day, day, 0.0),
+            h if h < 18.0 => (day, sunset, h - 17.0),
+            h if h < 20.0 => (sunset, sunset, 0.0),
+            h if h < 21.0 => (sunset, night, h - 20.0),
+            _ => (night, night, 0.0),
         };
         for (key, a) in from {
             let Some((_, b)) = to.iter().find(|(n, _)| n == key) else { continue };
@@ -441,6 +459,9 @@ impl Environment {
                 blend(&mut f, fields, 1.0);
             }
         }
+        // A chosen time of day (Home's night/day/sunset EnvNodes) replaces the
+        // volume result: those nodes are the level's own complete environments.
+        f.extend(self.time_fields.iter().map(|(k, v)| (k.clone(), v.clone())));
         let changed = f != self.fields;
         self.fields = f;
         if changed {
@@ -539,7 +560,10 @@ pub fn fill_frame(u: &mut UboData, cam: &Camera, env: &Environment, time: f32, w
     u.set("u_sunSizeIntMoonPhase", &[env.sun_size(), env.sun_intensity(), ai.sun_to_moon, env.v("moonPhase", 1, &[0.0])[0]]);
     let g = env.v("grassTint", 3, &[1.0, 1.0, 1.0]);
     u.set("u_grassSpecularTint", &g);
-    u.set("u_probeExposure", &[1.0]);
+    // sub_141937560: ambience+0x69A24 = max(post averageLum (+0x15C) × 10
+    // (dword_141DCC7C0), 1e-4 (dword_141DCC560)). Not a constant 1: in dark
+    // levels it scales the ambient/probe light down with the exposure.
+    u.set("u_probeExposure", &[probe_exposure()]);
     u.set("u_sunAccess", &[1.0, 1.0]);
     u.set("u_windVec", &[1.0, 0.0, 0.0]);
     u.set("u_windScroll0", &[time * 0.017, time * 0.011, 0.0, 0.0]);
@@ -717,14 +741,14 @@ impl OfficialTerrain {
             let color = material_color(sem, m.material, base);
             let vs_obj = prog.block_named(0, "PerObjectUniforms").map(|(_, b, size)| {
                 let mut u = UboData::new(b, *size);
-                write_material(&mut u, color, sem, t.bounds_min, t.bounds_max);
+                write_material(&mut u, color, sem, m.material, t.bounds_min, t.bounds_max);
                 let buf = gl.create_buffer().unwrap();
                 u.upload(gl, &buf);
                 buf
             });
             let fs_obj = prog.block_named(1, "PerObjectUniforms").map(|(_, b, size)| {
                 let mut u = UboData::new(b, *size);
-                write_material(&mut u, color, sem, t.bounds_min, t.bounds_max);
+                write_material(&mut u, color, sem, m.material, t.bounds_min, t.bounds_max);
                 let buf = gl.create_buffer().unwrap();
                 u.upload(gl, &buf);
                 buf
@@ -895,12 +919,22 @@ pub fn material_color(sem: &Value, id: u8, level: Option<&LevelMaterial>) -> [f3
     }
 }
 
-fn write_material(u: &mut UboData, c: [f32; 3], sem: &Value, bmin: [f32; 3], bmax: [f32; 3]) {
+/// Per-material `u_matMetalness` / `u_matRoughness` / `u_matUvScale`
+/// (material struct +0x84 / +0x88 / +0x8C, Sky.exe sub_140F65D00), falling
+/// back to the semantics defaults.
+pub fn material_surface(sem: &Value, id: u8) -> (f32, f32, f32) {
     let po = &sem["terrain"]["perObject"];
+    let e = material_entry(sem, id);
+    let get = |k: &str, d: &str, def: f64| e[k].as_f64().or_else(|| po[d]["value"].as_f64()).unwrap_or(def) as f32;
+    (get("metalness", "u_matMetalness", 0.0), get("roughness", "u_matRoughness", 0.5), get("uvScale", "u_matUvScale", 1.0))
+}
+
+fn write_material(u: &mut UboData, c: [f32; 3], sem: &Value, id: u8, bmin: [f32; 3], bmax: [f32; 3]) {
+    let (metal, rough, uv) = material_surface(sem, id);
     u.set("u_matColor", &c);
-    u.set("u_matUvScale", &[po["u_matUvScale"]["value"].as_f64().unwrap_or(1.0) as f32]);
-    u.set("u_matMetalness", &[po["u_matMetalness"]["value"].as_f64().unwrap_or(0.0) as f32]);
-    u.set("u_matRoughness", &[po["u_matRoughness"]["value"].as_f64().unwrap_or(0.5) as f32]);
+    u.set("u_matUvScale", &[uv]);
+    u.set("u_matMetalness", &[metal]);
+    u.set("u_matRoughness", &[rough]);
     if u.has("u_worldToLevel") {
         // World → normalised level coordinates (0..1 over the terrain bounds).
         let lo = Vec3::from(bmin);

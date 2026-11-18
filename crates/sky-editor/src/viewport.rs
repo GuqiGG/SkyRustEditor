@@ -45,11 +45,14 @@ pub struct CameraCtl {
     fly: Option<Fly>,
     center: Vec3,
     diag: f32,
+    /// Q/E turn the view left/right (true) or move down/up (false); T toggles.
+    pub qe_rotate: bool,
 }
 
 impl Default for CameraCtl {
     fn default() -> Self {
-        Self { cam: Camera::default(), keys: HashSet::new(), looking: false, dolly: Vec3::ZERO, fly: None, center: Vec3::ZERO, diag: 500.0 }
+        Self { cam: Camera::default(), keys: HashSet::new(), looking: false, dolly: Vec3::ZERO, fly: None, center: Vec3::ZERO, diag: 500.0,
+            qe_rotate: crate::dom::local_get("sky.qeRotate").as_deref() != Some("0") }
     }
 }
 
@@ -132,14 +135,66 @@ impl CameraCtl {
     }
 
     pub fn on_look(&mut self, dx: f32, dy: f32) {
+        // Drag in screen space: undo the bank so dragging right still turns
+        // towards the screen's right edge when the view is tilted.
+        let (s, c) = self.cam.roll.sin_cos();
+        let (dx, dy) = (dx * c - dy * s, dx * s + dy * c);
         self.cam.yaw += dx * LOOK_SENS;
         self.cam.pitch = (self.cam.pitch - dy * LOOK_SENS).clamp(-1.55, 1.55);
         self.fly = None;
     }
 
+    /// Put the camera at an exact pose (keyframe timeline).
+    pub fn place(&mut self, pos: Vec3, yaw: f32, pitch: f32, roll: f32) {
+        self.cam.position = pos;
+        self.cam.roll = roll;
+        self.cam.yaw = yaw;
+        self.cam.pitch = pitch;
+        self.fly = None;
+        self.dolly = Vec3::ZERO;
+    }
+
+    /// Q/E tilt (when `qe_rotate`): bank the camera ~45°/s (Shift doubles),
+    /// Q leans left, E right; R levels it. Returns true while tilting.
+    fn turn(&mut self, dt: f32) -> bool {
+        if !self.qe_rotate {
+            return false;
+        }
+        let k = |c: &str| self.keys.contains(c);
+        let dir = (k("KeyE") as i32 - k("KeyQ") as i32) as f32;
+        if dir == 0.0 {
+            return false;
+        }
+        let fast = if k("ShiftLeft") || k("ShiftRight") { 2.0 } else { 1.0 };
+        let pi = std::f32::consts::PI;
+        self.cam.roll = (self.cam.roll + dir * 0.8 * fast * dt + pi).rem_euclid(std::f32::consts::TAU) - pi;
+        self.fly = None;
+        true
+    }
+
+    /// Walk mode (真实模式): WASD relative to the view heading, Shift runs,
+    /// Space jumps; the camera sits at the character's eye.
+    pub fn update_walk(&mut self, dt: f32, world: &crate::walk::CollisionWorld, walker: &mut crate::walk::Walker) {
+        self.turn(dt);
+        let k = |c: &str| self.keys.contains(c);
+        let fwd = { let f = self.cam.forward(); Vec3::new(f.x, 0.0, f.z).normalize_or_zero() };
+        let right = self.cam.right();
+        let mut wish = Vec3::ZERO;
+        if k("KeyW") { wish += fwd; }
+        if k("KeyS") { wish -= fwd; }
+        if k("KeyD") { wish += right; }
+        if k("KeyA") { wish -= right; }
+        let wish = wish.normalize_or_zero();
+        walker.step(world, wish, k("ShiftLeft") || k("ShiftRight"), k("Space"), dt);
+        self.cam.position = walker.eye();
+        self.fly = None;
+        self.dolly = Vec3::ZERO;
+    }
+
     /// Returns true while anything is animating.
     pub fn update(&mut self, dt: f32) -> bool {
         let mut active = false;
+        let turned = self.turn(dt);
         let mut mv = Vec3::ZERO;
         let k = |c: &str| self.keys.contains(c);
         if k("KeyW") {
@@ -154,11 +209,15 @@ impl CameraCtl {
         if k("KeyA") {
             mv -= self.cam.right();
         }
-        if k("KeyE") {
-            mv += Vec3::Y;
-        }
-        if k("KeyQ") {
-            mv -= Vec3::Y;
+        if turned {
+            active = true;
+        } else if !self.qe_rotate {
+            if k("KeyE") {
+                mv += Vec3::Y;
+            }
+            if k("KeyQ") {
+                mv -= Vec3::Y;
+            }
         }
         if mv != Vec3::ZERO {
             self.cam.position += mv.normalize() * self.move_speed() * dt;
@@ -209,6 +268,13 @@ pub fn wire(canvas: &HtmlCanvasElement) {
         }
         let code = e.code();
         match code.as_str() {
+            "KeyG" => app::toggle_walk(),
+            "KeyT" => app::toggle_qe(),
+            "KeyR" => app::level_roll(),
+            "Space" if app().borrow().walker.is_some() => {
+                app().borrow_mut().cam.keys.insert(code);
+                e.prevent_default();
+            }
             "KeyW" | "KeyA" | "KeyS" | "KeyD" | "KeyQ" | "KeyE" | "ShiftLeft" | "ShiftRight" => {
                 app().borrow_mut().cam.keys.insert(code);
                 e.prevent_default();
@@ -311,6 +377,12 @@ fn pick(canvas: &HtmlCanvasElement, x: f32, y: f32) {
     app::select_instance(hit);
 }
 
+thread_local! {
+    /// Scene clock override in seconds (video export steps it by exactly
+    /// 1/fps per frame); negative = follow the wall clock.
+    pub static FIXED_CLOCK: std::cell::Cell<f64> = const { std::cell::Cell::new(-1.0) };
+}
+
 struct FrameStats {
     last: f64,
     acc_ms: f64,
@@ -335,13 +407,26 @@ pub fn start_loop() {
             let draw = {
                 let a = app();
                 let mut a = a.borrow_mut();
-                if a.cam.update(dt) || a.cam.looking {
+                let walking = {
+                    let crate::app::App { cam, walker, collision, .. } = &mut *a;
+                    match walker.as_mut() {
+                        Some(w) => {
+                            cam.update_walk(dt, collision, w);
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if walking || a.cam.update(dt) || a.cam.looking {
                     by_id("viewport-hint").class_list().add_1("gone").ok();
                 }
                 let canvas: HtmlCanvasElement = by_id("canvas").unchecked_into();
-                let dpr = window().device_pixel_ratio().min(2.0);
-                let w = (canvas.client_width() as f64 * dpr).round().max(1.0) as u32;
-                let h = (canvas.client_height() as f64 * dpr).round().max(1.0) as u32;
+                // Render scale (settings, 50–200%): the canvas backing store is
+                // rendered at this multiple of the display resolution and the
+                // browser scales it to the element size (200% = 2×2 supersampling).
+                let dpr = window().device_pixel_ratio().min(2.0) * a.render_scale as f64;
+                let w = (canvas.client_width() as f64 * dpr).round().clamp(1.0, 8192.0) as u32;
+                let h = (canvas.client_height() as f64 * dpr).round().clamp(1.0, 8192.0) as u32;
                 if canvas.width() != w || canvas.height() != h {
                     canvas.set_width(w);
                     canvas.set_height(h);
@@ -355,7 +440,10 @@ pub fn start_loop() {
                     crate::app::update_cam_hud(&cam, &entry.name);
                 }
                 let gl = a.gl.clone();
-                let time = ((now - a.started_at) / 1000.0) as f32;
+                let time = match FIXED_CLOCK.with(|c| c.get()) {
+                    t if t >= 0.0 => t as f32,
+                    _ => ((now - a.started_at) / 1000.0) as f32,
+                };
                 a.target.resize(&gl, w as i32, h as i32);
                 a.target.bind(&gl);
                 // Alpha 0 everywhere: FogUpsample reads opaque.w = 1 as "show over
@@ -368,7 +456,7 @@ pub fn start_loop() {
                 }
                 let crate::app::App { renderer, level, official_terrain, official_sky, official_clouds, official_tonemap, official_models, foam, vegetation, show_vegetation, bloom, programs, frame_ubo, env, terrain_textures, black, white, cube, sem, target, payload, .. } = &mut *a;
                 if let Some(l) = level.as_mut() {
-                    l.animate(&gl, time, cam.position);
+                    l.animate(&gl, time, &cam);
                 }
                 let stats = level.as_ref().map(|level| {
                     let use_official = renderer.terrain_view == 0;

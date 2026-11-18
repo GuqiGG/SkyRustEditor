@@ -187,7 +187,7 @@ fn parse_skeleton(tail: &[u8]) -> Result<Skeleton> {
         let un = |v: u16| v as f32 / 65535.0;
         for _ in 0..frames {
             let mut pose = base.clone();
-            let mut read_scale = |c: &mut Reader, pose: &mut Vec<Trs>| -> Result<()> {
+            let read_scale = |c: &mut Reader, pose: &mut Vec<Trs>| -> Result<()> {
                 for &b in &scl {
                     pose[b].s = [c.f32()?, c.f32()?, c.f32()?];
                 }

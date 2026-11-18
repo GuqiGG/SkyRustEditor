@@ -9,5 +9,4 @@ sky-formats.workspace = true
 sky-spirv.workspace = true
 sky-assets.workspace = true
 anyhow.workspace = true
-serde_json.workspace = true
 glam.workspace = true

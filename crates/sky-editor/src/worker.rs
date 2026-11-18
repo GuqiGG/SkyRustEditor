@@ -422,6 +422,7 @@ async fn load_level(v: &Vfs, e: &LevelEntry) -> Result<LevelPayload> {
             let mut v = level::mesh_instances(&tg);
             v.extend(level::beamo_instances(&tg, &mats));
             sky_formats::motion::bind(&tg, &mut v);
+            terrain_mesh_materials(&mut v, &mats);
             for inst in &mut v {
                 if let Some(ev) = event_member.get(&inst.object) {
                     inst.events = ev.clone();
@@ -615,4 +616,45 @@ async fn level_titles(v: &crate::vfs::Vfs, root: &str, levels: &[String]) -> Vec
                 .map(|t| (l, t))
         })
         .collect()
+}
+
+/// Level geometry that uses a terrain material (LevelMesh with useCustomShader
+/// 0, Beamo whose LevelMaterial is not custom, and explicit `*ShMesh` terrain
+/// mesh shaders without parameters): the engine draws it with the material
+/// id's terrain shader in its Mesh variant (RockFaceSh → RockFaceShMesh, …),
+/// taking the geo textures and colour from the terrain material table, like
+/// the terrain itself. Fill shader and parameters so the official model path
+/// can draw it.
+fn terrain_mesh_materials(v: &mut [level::MeshInstance], mats: &[level::LevelMaterial]) {
+    use sky_formats::level::{ParamValue, ShaderParam};
+    let sem = sky_render::official::semantics();
+    for inst in v.iter_mut() {
+        let terrain_family = inst.shader.ends_with("ShMesh") && inst.params.iter().all(|p| !matches!(&p.value, ParamValue::Texture(t) if !t.is_empty()));
+        if !inst.shader.is_empty() && !terrain_family {
+            continue;
+        }
+        if inst.shader.is_empty() {
+            let base = sky_render::official::shader_for_material(&sem, inst.material);
+            inst.shader = if base.ends_with("Mesh") { base } else { format!("{base}Mesh") };
+        }
+        // Colour: the level's non-custom LevelMaterial for this id when it has
+        // one, else the terrain table (same rule as the terrain).
+        let level_mat = mats.iter().find(|m| m.material == inst.material && !m.custom_shader);
+        let c = sky_render::official::material_color(&sem, inst.material, level_mat);
+        let mut params: Vec<ShaderParam> = sky_render::official::material_textures(&sem, inst.material)
+            .into_iter()
+            .map(|(uniform, image)| ShaderParam { uniform, value: ParamValue::Texture(image) })
+            .collect();
+        let (metal, rough, uv) = sky_render::official::material_surface(&sem, inst.material);
+        for (uniform, value) in [
+            ("u_matColor", [c[0], c[1], c[2], 0.0]),
+            ("u_matUvScale", [uv, 0.0, 0.0, 0.0]),
+            ("u_matMetalness", [metal, 0.0, 0.0, 0.0]),
+            ("u_matRoughness", [rough, 0.0, 0.0, 0.0]),
+        ] {
+            params.push(ShaderParam { uniform: uniform.to_string(), value: ParamValue::Vec4(value) });
+        }
+        params.extend(inst.params.iter().filter(|p| matches!(p.value, ParamValue::Vec4(_))).cloned());
+        inst.params = params;
+    }
 }

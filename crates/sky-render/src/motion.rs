@@ -104,7 +104,10 @@ impl Motion {
                     let right = Vec3::Y.cross(forward).try_normalize().unwrap_or(Vec3::X);
                     let up = forward.cross(right).normalize();
                     return Mat4::from_translation(*origin + translate)
-                        * Mat4::from_mat3(Mat3::from_cols(right, up, forward) * *inverse_basis)
+                        // Sky models face −Z (e.g. CharBirdDawnAnim: M_head at −Z of
+                        // M_chest), so the travel direction maps to local −Z: the
+                        // rail frame turned 180° about Y (no mirroring).
+                        * Mat4::from_mat3(Mat3::from_cols(-right, up, -forward) * *inverse_basis)
                         * Mat4::from_translation(-*origin) * model;
                 }
                 Mat4::from_translation(translate) * model

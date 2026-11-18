@@ -252,6 +252,8 @@ pub struct LevelGpu {
     motion: Vec<(usize, Mat4, Vec<crate::motion::Motion>)>,
     animated_batches: Vec<usize>,
     skin_tick: i64,
+    /// Last time (s) each skinned mesh was re-skinned.
+    skin_last: HashMap<String, f32>,
     instance_batch: Vec<(usize, usize)>,
     mat_tex: WebGlTexture,
     pub bounds_min: Vec3,
@@ -482,6 +484,7 @@ impl PreviewRenderer {
             motion,
             animated_batches,
             skin_tick: -1,
+            skin_last: HashMap::new(),
             instance_batch,
             mat_tex,
             bounds_min: bmin,
@@ -883,23 +886,37 @@ fn transform_aabb(m: &Mat4, lo: Vec3, hi: Vec3) -> (Vec3, Vec3) {
 impl LevelGpu {
     /// Advance BIN motion (RotateObject / MoveObjectAlongRail) to `time` seconds,
     /// and play the embedded skeletal clips (CPU skinning of LOD 0).
-    pub fn animate(&mut self, gl: &GL, time: f32, cam: Vec3) {
-        // Skin only meshes with an instance near the camera, at most 30 times a second.
+    pub fn animate(&mut self, gl: &GL, time: f32, view: &Camera) {
+        let cam = view.position;
+        // CPU skinning is the costly part. Skin a mesh only while one of its
+        // instances is on screen (bounds padded 25% for poses that leave the
+        // bind-pose box) and within 250 m, and refresh it less often with
+        // distance: 30 Hz under 60 m, 15 Hz under 150 m, 8 Hz beyond.
         let tick = (time * 30.0).floor() as i64;
         if self.skin_tick != tick {
             self.skin_tick = tick;
-            let mut near: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let frustum = frustum_planes(&view.view_proj_gl());
+            let mut due: HashMap<&str, f32> = HashMap::new();
             for b in &self.batches {
-                if b.vao.is_some() && self.meshes.get(&b.mesh).is_some_and(|m| m.anim.is_some()) {
-                    let d = (cam.clamp(b.world_min, b.world_max) - cam).length();
-                    if d < 250.0 {
-                        near.insert(b.mesh.as_str());
-                    }
+                if b.vao.is_none() || !self.meshes.get(&b.mesh).is_some_and(|m| m.anim.is_some()) {
+                    continue;
                 }
+                let pad = (b.world_max - b.world_min) * 0.125;
+                let (lo, hi) = (b.world_min - pad, b.world_max + pad);
+                let d = (cam.clamp(lo, hi) - cam).length();
+                if d >= 250.0 || !aabb_visible(&frustum, lo, hi) {
+                    continue;
+                }
+                let e = due.entry(b.mesh.as_str()).or_insert(f32::MAX);
+                *e = e.min(d);
             }
             for (key, gm) in &self.meshes {
-                if let (Some((pos, nrm, skin, sk)), true) = (&gm.anim, near.contains(key.as_str())) {
+                let (Some((pos, nrm, skin, sk)), Some(&d)) = (&gm.anim, due.get(key.as_str())) else { continue };
+                let interval = if d < 60.0 { 1.0 / 30.0 } else if d < 150.0 { 1.0 / 15.0 } else { 1.0 / 8.0 };
+                let last = self.skin_last.get(key).copied().unwrap_or(f32::NEG_INFINITY);
+                if time - last >= interval * 0.999 {
                     skin_mesh(gl, gm, pos, nrm, skin, sk, time);
+                    self.skin_last.insert(key.clone(), time);
                 }
             }
         }

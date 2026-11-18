@@ -83,6 +83,38 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Some("birdpath") => {
+            // Root-motion direction vs head direction of a skinned clip (model space).
+            use glam::{Mat4, Quat, Vec3};
+            let root = resolve(&args[2])?;
+            let idx = AssetIndex::build(walk(&root));
+            let p = idx.mesh_path(&args[3]).ok_or_else(|| anyhow::anyhow!("no mesh"))?;
+            let m = sky_formats::mesh::Mesh::parse(&std::fs::read(root.join(p))?)?;
+            let sk = m.skeleton.as_ref().ok_or_else(|| anyhow::anyhow!("no skeleton"))?;
+            let names: Vec<String> = sk.bones.iter().map(|b| b.name.clone()).collect();
+            println!("bones: {:?}", names);
+            let trs = |t: &sky_formats::mesh::Trs| Mat4::from_scale_rotation_translation(Vec3::from(t.s), Quat::from_array(t.q), Vec3::from(t.t));
+            let global = |pose: &[sky_formats::mesh::Trs], i: usize| -> Mat4 {
+                let mut m = trs(&pose[i]);
+                let mut j = sk.bones[i].parent;
+                while j >= 0 { m = trs(&pose[j as usize]) * m; j = sk.bones[j as usize].parent; }
+                m
+            };
+            let head = names.iter().position(|n| n.to_ascii_lowercase().contains(args.get(4).map(String::as_str).unwrap_or("head"))).unwrap_or(sk.bones.len() - 1);
+            let rootb = sk.bones.iter().position(|b| b.parent < 0).unwrap_or(0);
+            println!("root {} head {} frames {}", names[rootb], names[head], sk.frames.len());
+            let n = sk.frames.len();
+            for f in (0..n).step_by((n / 12).max(1)) {
+                let g = sk.frames[f].as_slice();
+                let r = global(g, rootb).w_axis.truncate();
+                let h = global(g, head).w_axis.truncate();
+                let r2 = global(sk.frames[(f + 1).min(n - 1)].as_slice(), rootb).w_axis.truncate();
+                let v = r2 - r;
+                let d = (h - r).normalize_or_zero();
+                println!("f{f:4} root ({:7.2},{:7.2},{:7.2}) vel ({:6.3},{:6.3},{:6.3}) headdir ({:5.2},{:5.2},{:5.2}) cos {:5.2}", r.x, r.y, r.z, v.x, v.y, v.z, d.x, d.y, d.z, v.normalize_or_zero().dot(d));
+            }
+            Ok(())
+        }
         Some("anim") => anim_coverage(&resolve(&args[2])?),
         Some("skinstats") => skin_stats(&resolve(&args[2])?, &args[3]),
         Some("animlist") => anim_list(&resolve(&args[2])?, &args[3]),
@@ -653,7 +685,7 @@ fn probe_mesh_light(root: &Path, name: &str) -> anyhow::Result<()> {
                 // Order test: map mesh vertices to welded ids by first occurrence in
                 // vertex order vs in index order; smoother light across triangles wins.
                 let key = |v: usize| [&l.positions[v * 16..v * 16 + 12], &l.normals[v * 4..v * 4 + 3]].concat();
-                let mut score = |order: &mut dyn Iterator<Item = usize>| -> f64 {
+                let score = |order: &mut dyn Iterator<Item = usize>| -> f64 {
                     let mut ids = std::collections::HashMap::new();
                     let mut map = vec![0usize; l.vertex_count as usize];
                     for v in order {

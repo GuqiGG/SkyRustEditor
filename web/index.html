@@ -89,6 +89,22 @@
         <button data-tview="1" aria-pressed="false" data-en="Baked light">烘焙光</button>
         <button data-tview="2" aria-pressed="false" data-en="Material">材质色</button>
       </div>
+      <button id="btn-walk" class="btn quiet walk" aria-pressed="false" title="真实模式：有重力和碰撞，WASD 走、Shift 跑、空格跳（快捷键 G）" data-en="Walk">真实模式</button>
+      <label class="render-scale fov" title="视野角度（FOV）：拖动调整，双击恢复 60°">
+        <span>FOV</span>
+        <input type="range" id="fov-slider" min="10" max="140" step="1" value="60" aria-label="视野角度">
+        <span id="fov-val" class="fov-val">60°</span>
+      </label>
+      <label class="render-scale" title="渲染倍率：高于 100% 时先按更高分辨率渲染再缩小显示，更清晰但更耗 GPU">
+        <span data-en="Render">渲染</span>
+        <select id="render-scale" aria-label="渲染倍率">
+          <option value="50">50%</option>
+          <option value="75">75%</option>
+          <option value="100" selected>100%</option>
+          <option value="150">150%</option>
+          <option value="200">200%</option>
+        </select>
+      </label>
       <button id="btn-change-dir" class="btn quiet" data-en="Change folder">更换目录</button>
       <button id="btn-lang" class="btn quiet lang" aria-label="切换语言 / Switch language">EN</button>
     </header>
@@ -106,6 +122,12 @@
           <button class="mk-chip k4" id="mk-4" aria-pressed="true" data-en="NPC">NPC</button>
           <button class="mk-chip k5" id="mk-5" aria-pressed="true" data-en="Interact">互动</button>
           <button class="mk-chip kg" id="btn-grass" aria-pressed="true" data-en="Grass">草花</button>
+        </div>
+        <div class="time-row hidden" id="time-row">
+          <span class="time-title" data-en="Time">时间</span>
+          <input type="range" id="time-slider" min="0" max="24" step="0.05" value="12" aria-label="时间">
+          <span class="time-label" id="time-label">12:00</span>
+          <button class="mk-chip" id="time-local" aria-pressed="true" data-en="Local">本地时间</button>
         </div>
         <div id="layers"></div>
       </div>
@@ -129,7 +151,7 @@
       <div class="markers" id="markers" aria-hidden="true"></div>
       <canvas id="canvas" tabindex="0" aria-label="3D 视口。WASD 移动，按住右键转动镜头，滚轮推拉，左键选择。"></canvas>
       <div class="badge" id="render-badge" title="官方 .spv 着色器接入前，视口使用编辑器自己的预览着色（贴图 × 烘焙光）。这不是游戏画面。"><span class="dot"></span><span id="render-badge-text">预览着色 · 非官方画面</span></div>
-      <div class="hint" id="viewport-hint"><span class="kbd">W A S D</span><span data-en="Move">移动</span><span class="kbd">Q E</span><span data-en="Up/down">升降</span><span class="kbd" data-en="Right-drag">右键拖动</span><span data-en="Look">转向</span><span class="kbd" data-en="Wheel">滚轮</span><span data-en="Dolly">推拉</span><span class="kbd">F</span><span data-en="Focus">聚焦</span><span class="kbd">F1</span><span data-en="Hide UI">隐藏界面</span></div>
+      <div class="hint" id="viewport-hint"><span class="kbd">W A S D</span><span data-en="Move">移动</span><span class="kbd">Q E</span><span id="hint-qe" data-en="Tilt">倾斜</span><span class="kbd">R</span><span data-en="Level">回正</span><span class="kbd">T</span><span data-en="Q/E mode">切换</span><span class="kbd" data-en="Right-drag">右键拖动</span><span data-en="Look">转向</span><span class="kbd" data-en="Wheel">滚轮</span><span data-en="Dolly">推拉</span><span class="kbd">F</span><span data-en="Focus">聚焦</span><span class="kbd">F1</span><span data-en="Hide UI">隐藏界面</span></div>
       <div class="overlay-msg" id="viewport-msg" hidden>
         <span id="viewport-msg-text">正在加载</span>
         <div class="progress-track indeterminate"><div class="progress-fill"></div></div>
@@ -155,6 +177,7 @@
   <div id="popover-root"></div>
 
   <script src="i18n.js"></script>
+  <script src="camtrack.js"></script>
   <script type="module" src="boot.js"></script>
 </body>
 </html>
