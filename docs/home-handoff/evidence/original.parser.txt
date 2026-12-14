@@ -1,0 +1,13 @@
+10094 objects, top types [("Clump", 3365), ("Marker", 967), ("LevelMesh", 696), ("Enable", 474), ("FireWorkShow", 273), ("ScheduledEvent", 251), ("SnapToCam", 239), ("Delay", 198), ("Npc_Appear", 177), ("OnUnlocked", 169), ("TerrainBlob", 165), ("Npc_PlayAnim", 161)]
+696 mesh instances, 11 materials
+  mat  16 Cliff                  Mesh           custom=false base=[0.23826, 0.23826, 0.23826, 1.0]
+  mat  30 Wood                   MeshSh         custom=false base=[0.33818, 0.33818, 0.33818, 1.0]
+  mat  16 Simple Stone           MeshSh         custom=true base=[0.047366, 0.047366, 0.047366, 1.0]
+  mat  24 STONE RAMP             MeshSh         custom=true base=[0.10614, 0.176826, 0.199868, 1.0]
+  mat  35 Snow                   MeshShAlphaSdf custom=false base=[0.5373, 0.789912, 1.0, 1.0]
+  mat  16 IntroGate              MeshSh         custom=true base=[0.047366, 0.047366, 0.047366, 1.0]
+  mat  32 Sand                   Mesh           custom=false base=[0.23826, 0.23826, 0.23826, 1.0]
+  mat  16 STONE MOTIFS           MeshShAlphaSdf custom=true base=[0.5373, 0.789912, 1.0, 1.0]
+  mat  16 STONE MOTIFS           MeshShAlphaSdf custom=true base=[0.5373, 0.789912, 1.0, 1.0]
+  mat  16 BasicGeoAtlas1         MeshSh         custom=true base=[0.179434, 0.198602, 0.217638, 1.0]
+  mat  16 STONE GRUNGE 2         MeshSh         custom=true base=[0.101366, 0.179319, 0.275289, 1.0]

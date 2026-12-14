@@ -8,3 +8,4 @@ sky-core.workspace = true
 serde.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
+texture2ddecoder = "0.1.2"

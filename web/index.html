@@ -6,6 +6,7 @@
   <title>Sky Editor</title>
   <meta name="color-scheme" content="dark">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="title.css">
   <link rel="modulepreload" href="pkg/sky_editor.js">
 </head>
 <body>
@@ -18,11 +19,74 @@
     <symbol id="i-eye-off" viewBox="0 0 16 16"><path d="M2.5 2.5l11 11M6.6 4.2A6 6 0 0 1 8 3.5c4 0 6.5 4.5 6.5 4.5a11 11 0 0 1-1.8 2.3M4.3 5.4A11 11 0 0 0 1.5 8S4 12.5 8 12.5a6 6 0 0 0 2.4-.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></symbol>
   </svg>
 
+  <!-- Shared live scene canvas; Rust moves the existing editor canvas here while the map menu is active. -->
+  <div id="menu-background" aria-hidden="true" hidden></div>
+
+  <section id="screen-projects" hidden aria-labelledby="projects-title">
+    <div class="projects-window">
+      <header class="projects-header">
+        <div class="brand"><svg aria-hidden="true"><use href="#i-mark"/></svg>Sky Editor</div>
+        <h1 id="projects-title" class="title" tabindex="-1">项目管理器</h1>
+      </header>
+      <div class="projects-body">
+        <div class="projects-recent">
+          <h2 id="projects-recent-title">最近项目</h2>
+          <div id="project-list" role="group" aria-labelledby="projects-recent-title"></div>
+          <div id="project-empty">
+            <svg width="32" height="32" aria-hidden="true"><use href="#i-folder"/></svg>
+            <strong>暂无项目</strong>
+            <span>新建项目，或导入已有的项目文件。</span>
+          </div>
+        </div>
+        <div class="projects-actions" role="group" aria-label="项目操作">
+          <button id="project-new" type="button" class="btn primary">新建项目</button>
+          <button id="project-import" type="button" class="btn">导入项目文件</button>
+          <button id="project-open" type="button" class="btn" disabled>打开选中项目</button>
+          <button id="project-export" type="button" class="btn" disabled>导出项目</button>
+          <button id="project-delete" type="button" class="btn project-danger" disabled>删除项目</button>
+        </div>
+      </div>
+      <footer class="projects-footer">
+        <span>双击列表中的项目即可打开</span>
+        <a id="project-legacy-entry" class="btn quiet" hidden>打开旧版编辑器存档</a>
+        <span id="project-status" role="status"></span>
+      </footer>
+    </div>
+  </section>
+
+  <dialog id="project-dialog" aria-labelledby="project-dialog-title">
+    <form id="project-form" method="dialog">
+      <h2 id="project-dialog-title" class="title">新建项目</h2>
+      <label>项目名称
+        <input id="project-name" class="input" type="text" required maxlength="80" autofocus>
+      </label>
+      <label>资源来源
+        <select id="project-source" class="input" required></select>
+      </label>
+      <p id="project-dialog-status" role="status"></p>
+      <div class="actions">
+        <button id="project-cancel" type="button" class="btn">取消</button>
+        <button id="project-create" type="submit" class="btn primary">创建项目</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="project-delete-dialog" aria-labelledby="project-delete-title" aria-describedby="project-delete-description">
+    <form method="dialog">
+      <h2 id="project-delete-title" class="title">删除项目</h2>
+      <p id="project-delete-description"></p>
+      <div class="actions">
+        <button class="btn" value="cancel" autofocus>取消</button>
+        <button class="btn project-danger" value="delete">确认删除</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- 1. Import -->
   <section id="screen-import" class="flow" hidden>
     <div class="flow-col">
       <div class="brand"><svg aria-hidden="true"><use href="#i-mark"/></svg>Sky Editor</div>
-      <h1 class="title">选择光遇的 assets 目录</h1>
+      <h1 class="title" id="import-title" tabindex="-1">选择光遇的 assets 目录</h1>
       <p class="lede">编辑器只读取这个目录，不会写入任何文件。</p>
 
       <div class="steps" aria-label="找到目录的步骤">
@@ -42,6 +106,9 @@
       <div class="actions">
         <button id="btn-resume" class="btn primary large" hidden>继续使用上次的目录</button>
         <button id="btn-pick" class="btn primary large">选择 assets 目录</button>
+        <button id="btn-import-mobile-setup" type="button" class="btn large" hidden>导入 APK / IPA / ZIP</button>
+        <a id="project-import-back" class="btn large" href="./" hidden>返回项目管理器</a>
+        <a id="btn-import-back" class="btn large" href="/?dev=1&amp;legacy=" hidden>返回 Steam 资源库</a>
       </div>
 
       <div class="hints">
@@ -64,15 +131,29 @@
     </div>
   </section>
 
-  <!-- 3. Map list -->
-  <section id="screen-maps" class="maps" hidden>
-    <div class="maps-head">
-      <div style="display:flex;flex-direction:column;gap:8px">
-        <div class="brand"><svg aria-hidden="true"><use href="#i-mark"/></svg>Sky Editor</div>
-        <h1 class="title">选择地图</h1>
-        <span class="caption" id="maps-summary"></span>
+  <!-- 3. Title screen -->
+  <section id="screen-title" class="title-screen" hidden aria-labelledby="title-heading">
+    <div class="title-content">
+      <h1 class="title-heading" id="title-heading" tabindex="-1">Sky Editor</h1>
+      <button id="btn-title-journey" class="title-journey" type="button">开始旅程 <span aria-hidden="true">→</span></button>
+      <p class="title-scene-status" id="title-scene-status" role="status" aria-live="polite">首次开始需要选择资源目录。</p>
+    </div>
+  </section>
+
+  <!-- 4. World selection -->
+  <section id="screen-maps" class="maps" hidden aria-labelledby="maps-title">
+    <header class="maps-head">
+      <div>
+        <h1 class="title" id="maps-title" tabindex="-1">选择地图</h1>
+        <span class="caption maps-summary" id="maps-summary"></span>
       </div>
+      <button id="btn-maps-title" type="button" class="btn quiet maps-back"><span aria-hidden="true">←</span> 返回标题</button>
+    </header>
+    <div class="maps-controls">
       <input id="maps-search" class="input" type="search" placeholder="搜索地图" aria-label="搜索地图">
+      <select id="legacy-library" class="input" aria-label="地图来源" hidden></select>
+      <button id="btn-import-mobile" type="button" class="btn" hidden>导入 APK / IPA / ZIP</button>
+      <button id="btn-import-assets" type="button" class="btn" hidden>导入 assets 文件夹</button>
     </div>
     <div class="maps-body" id="maps-body"></div>
   </section>
@@ -81,6 +162,7 @@
   <section id="screen-editor" class="editor" hidden>
     <header class="topbar">
       <div class="brand"><svg aria-hidden="true"><use href="#i-mark"/></svg>Sky Editor</div>
+      <button id="project-back" type="button" class="btn quiet" data-en="Projects" hidden>返回项目管理器</button>
       <div class="map-title"><span id="map-switch-name">—</span><span class="caption" id="map-switch-region"></span></div>
       <div class="spacer"></div>
       <span class="caption" data-en="Terrain">地形</span>
@@ -89,11 +171,25 @@
         <button data-tview="1" aria-pressed="false" data-en="Baked light">烘焙光</button>
         <button data-tview="2" aria-pressed="false" data-en="Material">材质色</button>
       </div>
-      <button id="btn-walk" class="btn quiet walk" aria-pressed="false" title="真实模式：有重力和碰撞，WASD 走、Shift 跑、空格跳（快捷键 G）" data-en="Walk">真实模式</button>
+      <button id="btn-walk" class="btn quiet walk" aria-pressed="false" title="真实模式：第一人称体感镜头，右键转头、WASD 走、Shift 跑、空格跳、C 切换变焦，滚轮微调（快捷键 G）" data-en="Walk">真实模式</button>
+      <label class="render-scale">
+        <span data-en="Lens">镜头</span>
+        <select id="bodycam-preset" aria-label="真实模式镜头 / Walk mode lens" title="仅用于真实模式与对应导出 / Applies to Walk mode and its exports">
+          <option value="0" data-en="Standard">标准</option>
+          <option value="1" data-en="Damaged tape">损坏磁带</option>
+          <option value="2" data-en="Tunnel vision">幽闭视野</option>
+          <option value="3" data-en="Night vision">夜视</option>
+        </select>
+      </label>
       <label class="render-scale fov" title="视野角度（FOV）：拖动调整，双击恢复 60°">
         <span>FOV</span>
         <input type="range" id="fov-slider" min="10" max="140" step="1" value="60" aria-label="视野角度">
         <span id="fov-val" class="fov-val">60°</span>
+      </label>
+      <label class="render-scale fov flight-speed-setting" title="自由飞行速度，Alt＋滚轮也可调整">
+        <span id="flight-speed-label" data-en="Flight speed">飞行速度</span>
+        <input type="range" id="flight-speed" min="0.1" max="10" step="0.01" value="1" aria-labelledby="flight-speed-label">
+        <span id="flight-speed-value" class="flight-speed-value">1.00×</span>
       </label>
       <label class="render-scale" title="渲染倍率：高于 100% 时先按更高分辨率渲染再缩小显示，更清晰但更耗 GPU">
         <span data-en="Render">渲染</span>
@@ -130,6 +226,9 @@
           <span class="time-label" id="time-label">12:00</span>
           <button class="mk-chip" id="time-local" aria-pressed="true" data-en="Local">本地时间</button>
         </div>
+        <label class="toggle-row"><input type="checkbox" id="scene-auto-travel" checked> <span data-en="Automatic portal travel">自动传送</span></label>
+        <label class="toggle-row"><input type="checkbox" id="scene-candles" checked> <span data-en="Show candles">显示蜡烛</span></label>
+        <label class="toggle-row"><input type="checkbox" id="scene-wings" checked> <span data-en="Show winged light">显示光翼</span></label>
         <div id="layers"></div>
       </div>
     </aside>
@@ -150,19 +249,254 @@
 
     <main class="viewport" id="viewport">
       <div class="markers" id="markers" aria-hidden="true"></div>
-      <canvas id="canvas" tabindex="0" aria-label="3D 视口。WASD 移动，按住右键转动镜头，滚轮推拉，左键选择。"></canvas>
-      <div class="badge" id="render-badge" title="官方 .spv 着色器接入前，视口使用编辑器自己的预览着色（贴图 × 烘焙光）。这不是游戏画面。"><span class="dot"></span><span id="render-badge-text">预览着色 · 非官方画面</span></div>
-      <div class="hint" id="viewport-hint"><span class="kbd">W A S D</span><span data-en="Move">移动</span><span class="kbd">Q E</span><span id="hint-qe" data-en="Tilt">倾斜</span><span class="kbd">R</span><span data-en="Level">回正</span><span class="kbd">T</span><span data-en="Q/E mode">切换</span><span class="kbd" data-en="Right-drag">右键拖动</span><span data-en="Look">转向</span><span class="kbd" data-en="Wheel">滚轮</span><span data-en="Dolly">推拉</span><span class="kbd">F</span><span data-en="Focus">聚焦</span><span class="kbd">F1</span><span data-en="Hide UI">隐藏界面</span></div>
+      <svg id="edit-gizmo" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" hidden>
+        <defs>
+          <marker id="edit-gizmo-tip" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto">
+            <path d="M1 1 11 6 1 11Z" fill="context-stroke"/>
+          </marker>
+          <marker id="edit-gizmo-square" viewBox="0 0 12 12" refX="6" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse">
+            <rect x="1" y="1" width="10" height="10" rx="1" fill="context-stroke"/>
+          </marker>
+        </defs>
+        <line id="gizmo-x" data-axis="x" marker-end="url(#edit-gizmo-tip)"/>
+        <line id="gizmo-y" data-axis="y" marker-end="url(#edit-gizmo-tip)"/>
+        <line id="gizmo-z" data-axis="z" marker-end="url(#edit-gizmo-tip)"/>
+        <path id="gizmo-ring-x" data-axis="x"/>
+        <path id="gizmo-ring-y" data-axis="y"/>
+        <path id="gizmo-ring-z" data-axis="z"/>
+      </svg>
+      <button id="edit-toggle" type="button" disabled class="ct-toggle" aria-pressed="false" aria-controls="edit-workspace" aria-label="场景编辑 / Scene edit" title="场景编辑 / Scene edit">
+        <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 5.5 4 4M4 20l4.5-1 11-11a2.8 2.8 0 0 0-4-4l-11 11L4 20Z"/></svg>
+      </button>
+      <button id="wardrobe-toggle" type="button" class="ct-toggle" aria-pressed="false" aria-controls="wardrobe-overlay" aria-label="光崽衣柜 / Outfit viewer" title="光崽衣柜 / Outfit viewer">
+        <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.2a1.9 1.9 0 1 1 1.6 1.9c-.9.2-1.6.8-1.6 1.6v.6"/><path d="M12 8.3 3.6 13.6c-.9.6-.5 2 .6 2h15.6c1.1 0 1.5-1.4.6-2L12 8.3Z"/><path d="M7.5 15.6v3.2a1.2 1.2 0 0 0 1.2 1.2h6.6a1.2 1.2 0 0 0 1.2-1.2v-3.2"/></svg>
+      </button>
+      <div id="edit-selection-box" aria-hidden="true" hidden></div>
+      <canvas id="canvas" tabindex="0" aria-label="3D 视口。WASD 移动，按住右键转动镜头，滚轮推拉，Alt 加滚轮调飞行速度，左键选择。"></canvas>
+      <svg id="region-overlay" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs>
+        <g id="region-icon-portal"><path d="M-4 4V-1a4 4 0 0 1 8 0v5M-5 4H5"/></g>
+        <g id="region-icon-trigger"><path d="M0-5 5 0 0 5-5 0Z"/></g>
+        <g id="region-icon-collision"><rect x="-4" y="-4" width="8" height="8" rx="1"/></g>
+      </defs><g id="region-badges"></g><path id="region-outline"/></svg>
+      <div class="viewport-top-tools" id="viewport-top-tools">
+      <div class="badge" id="render-badge" title="预览着色状态"><span class="dot"></span><span id="render-badge-text">预览着色 · 非官方画面</span></div>
+      <details id="region-overlay-tools" class="region-tools">
+        <summary><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></svg><span data-en="Regions">区域</span></summary>
+        <div class="region-panel">
+          <div class="region-toggles">
+            <label><input id="region-portals" type="checkbox"><span data-en="Portals">传送点</span></label>
+            <label><input id="region-triggers" type="checkbox"><span data-en="Triggers">触发区</span></label>
+            <label><input id="region-collision" type="checkbox"><span data-en="Collision bounds">碰撞范围</span></label>
+            <label><input id="region-pick" type="checkbox" checked><span data-en="Click to inspect">点选标记</span></label>
+          </div>
+          <input id="region-search" class="input" type="search" placeholder="搜索名称、类型或目的地" data-en-placeholder="Search names, types or destinations" aria-label="搜索原版区域">
+          <div id="region-count" class="caption" role="status">0 条</div>
+          <div id="region-list" aria-label="原版区域列表"></div>
+          <div class="region-pagination"><button id="region-prev" class="btn mini" type="button" data-en="Previous">上一页</button><button id="region-next" class="btn mini" type="button" data-en="Next">下一页</button></div>
+          <pre id="region-detail" hidden></pre>
+          <button id="region-focus" class="btn mini" type="button" hidden data-en="Focus selection">聚焦所选区域</button>
+        </div>
+      </details>
+      </div>
+      <div id="object-track" class="ct" aria-label="物体关键帧 / Object keyframes" data-time="0" hidden></div>
+      <div class="flight-speed-hud" id="flight-speed-hud" role="status">
+        <span data-en="Flight speed">飞行速度</span>
+        <strong id="flight-speed-hud-value" class="flight-speed-value">1.00×</strong>
+      </div>
+      <div class="hint" id="viewport-hint"><span class="kbd">W A S D</span><span data-en="Move">移动</span><span class="kbd">Q E</span><span id="hint-qe" data-en="Tilt">倾斜</span><span class="kbd">R</span><span data-en="Level">回正</span><span class="kbd">T</span><span data-en="Q/E mode">切换</span><span class="kbd" data-en="Right-drag">右键拖动</span><span data-en="Look">转向</span><span class="kbd" data-en="Wheel">滚轮</span><span data-en="Dolly">推拉</span><span class="kbd" data-en="Alt + Wheel">Alt＋滚轮</span><span data-en="Flight speed">飞行速度</span><span class="kbd">F</span><span data-en="Focus">聚焦</span><span class="kbd">F1</span><span data-en="Hide UI">隐藏界面</span></div>
+      <div id="player-controls" class="hint" hidden>WASD 移动 · 右键转向 · Shift 跑 · 空格跳</div>
       <div class="overlay-msg" id="viewport-msg" hidden>
         <span id="viewport-msg-text">正在加载</span>
         <div class="progress-track indeterminate"><div class="progress-fill"></div></div>
       </div>
     </main>
 
-    <aside class="panel right" aria-label="属性">
-      <div class="section"><div class="section-head"><span class="section-title" data-en="Properties">属性</span></div></div>
-      <div class="inspector" id="inspector"><div class="empty">在视口中点击一个物体查看它的属性。</div></div>
-    </aside>
+    <div class="right-col">
+      <aside class="panel right" aria-labelledby="properties-title">
+        <div class="section"><div class="section-head"><span class="section-title" id="properties-title" data-en="Properties">属性</span></div></div>
+        <div class="inspector" id="inspector"><div class="empty">在视口中点击一个物体查看它的属性。</div></div>
+      </aside>
+      <aside class="panel lighting-settings" aria-labelledby="lighting-title">
+        <div class="section"><div class="section-head"><span class="section-title" id="lighting-title" data-en="Render settings">渲染设置</span></div></div>
+        <label class="toggle-row"><input type="checkbox" id="lighting-clouds" checked> <span data-en="Clouds">云层</span></label>
+        <label class="toggle-row"><input type="checkbox" id="lighting-fog" checked> <span data-en="Fog">雾效</span></label>
+        <label class="toggle-row"><input type="checkbox" id="lighting-shadows" checked> <span data-en="Shadows">阴影</span></label>
+        <label class="toggle-row"><input type="checkbox" id="lighting-ao" checked> <span data-en="Ambient occlusion">环境光遮蔽</span></label>
+        <label class="toggle-row"><input type="checkbox" id="lighting-baked" checked> <span data-en="Baked lighting">烘焙光照</span></label>
+        <label class="toggle-row"><input type="checkbox" id="lighting-materials" checked> <span data-en="Material effects">材质效果</span></label>
+      </aside>
+    </div>
+
+    <section id="edit-workspace" aria-label="场景编辑 / Scene editing">
+      <section class="edit-pane edit-library" aria-labelledby="edit-title">
+        <h2 class="section-title" id="edit-title" data-en="Asset library">资产库</h2>
+        <input id="edit-search" class="input" type="search" placeholder="搜索资产" data-en-placeholder="Search assets" aria-label="搜索资产 / Search assets">
+        <select id="edit-asset" class="input" aria-label="资产 / Asset" hidden></select>
+        <div id="edit-categories" role="group" aria-label="分类 / Categories"></div>
+        <div id="edit-asset-grid" role="group" aria-label="资产 / Assets"></div>
+        <div class="edit-pagination" role="group" aria-label="资产分页 / Asset pages">
+          <button class="btn icon" id="edit-page-prev" type="button" aria-label="上一页 / Previous page" disabled><svg aria-hidden="true" width="12" height="12"><use href="#i-chev"/></svg></button>
+          <span id="edit-page-label" class="caption" aria-live="polite">—</span>
+          <button class="btn icon" id="edit-page-next" type="button" aria-label="下一页 / Next page" disabled><svg aria-hidden="true" width="12" height="12"><use href="#i-chev"/></svg></button>
+        </div>
+      </section>
+
+      <section class="edit-pane edit-brushes" aria-labelledby="edit-tool-title">
+        <div class="edit-tools-heading"><h2 class="section-title" id="edit-tool-title" data-en="Scene tools">场景工具</h2><span class="caption" data-en="Materials only · water visible">仅材质 · 保留水面</span></div>
+        <div id="edit-tools" role="group" aria-labelledby="edit-tool-title">
+          <button id="edit-tool-select" type="button" data-tool="select" aria-pressed="true" title="选择 / Select (1) · 左键拖动完全框选"><svg class="edit-tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 3 14 9-7 1-3 7Z"/></svg><span data-en="Select">选择</span><kbd aria-hidden="true">1</kbd></button>
+          <button id="edit-tool-place" type="button" data-tool="place" aria-pressed="false" title="放置 / Place (2)"><svg class="edit-tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 8 8-4 8 4v9l-8 4-8-4Zm0 0 8 4 8-4M12 12v9M18 2v6m-3-3h6"/></svg><span data-en="Place">放置</span><kbd aria-hidden="true">2</kbd></button>
+          <button id="edit-tool-brush" type="button" data-tool="brush" aria-pressed="false" title="笔刷 / Brush (3)"><svg class="edit-tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 12 7-8-1-1-8 7m-2 1 4 4M4 15c3-4 7-2 6 1s-4 5-8 5c2-2 0-4 2-6Z"/></svg><span data-en="Brush">笔刷</span><kbd aria-hidden="true">3</kbd></button>
+          <button id="edit-tool-erase" type="button" data-tool="erase" aria-pressed="false" title="擦除 / Erase (4)"><svg class="edit-tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 12 8-8a2 2 0 0 1 3 0l5 5a2 2 0 0 1 0 3l-8 8H8l-4-5a2 2 0 0 1 0-3Zm3-3 8 8M12 20h9"/></svg><span data-en="Erase">擦除</span><kbd aria-hidden="true">4</kbd></button>
+        </div>
+        <div id="edit-transform-modes" role="group" aria-label="变换模式 / Transform mode">
+          <button id="edit-mode-move" type="button" aria-pressed="true" title="移动 / Move (G)"><svg class="edit-tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M3 12h18m-12-6 3-3 3 3m-6 12 3 3 3-3M6 9l-3 3 3 3m12-6 3 3-3 3"/></svg><span data-en="Move">移动</span><kbd aria-hidden="true">G</kbd></button>
+          <button id="edit-mode-rotate" type="button" aria-pressed="false" title="旋转 / Rotate (R)"><svg class="edit-tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 8a8 8 0 1 0 1 7M19 3v5h-5"/><ellipse cx="12" cy="12" rx="4" ry="8"/></svg><span data-en="Rotate">旋转</span><kbd aria-hidden="true">R</kbd></button>
+          <button id="edit-mode-scale" type="button" aria-pressed="false" title="缩放 / Scale (S)"><svg class="edit-tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 15 9-9M4 14h6v6H4ZM15 3h6v6h-6Z"/></svg><span data-en="Scale">缩放</span><kbd aria-hidden="true">S</kbd></button>
+          <button id="edit-animation" type="button" aria-pressed="false" aria-controls="edit-animation-panel" aria-label="路径动画 / Path animation" title="路径动画 / Path animation"><svg class="edit-tool-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="18" r="2"/><circle cx="19" cy="6" r="2"/><path d="M7 18h6a4 4 0 0 0 0-8H9a4 4 0 0 1 0-8h5M17 6h-3"/></svg></button>
+        </div>
+        <div class="edit-presets-head">
+          <h3 id="edit-brush-title" data-en="Brush presets">笔刷预设</h3>
+          <p data-en="Choose a preset, then drag in the viewport.">选择预设后，在视口按住左键拖动。</p>
+        </div>
+        <div id="edit-brush-grid" role="group" aria-labelledby="edit-brush-title">
+          <button type="button" class="edit-preset" data-tile="cloud" aria-pressed="false" aria-labelledby="edit-preset-cloud" aria-describedby="edit-desc-cloud">
+            <svg class="edit-preset-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 17h11a4 4 0 0 0 .4-8A6 6 0 0 0 6 8a4.5 4.5 0 0 0 0 9Z"/></svg>
+            <!-- Hidden image retained for the existing WASM thumbnail bridge. -->
+            <img id="edit-preview-cloud" alt="" hidden>
+            <strong id="edit-preset-cloud" data-en="Original clouds">原版云</strong>
+            <span id="edit-desc-cloud" class="edit-preset-desc" data-en="Paint clouds in the air">在空中刷出云团</span>
+          </button>
+          <button type="button" class="edit-preset" data-tile="ground" aria-pressed="false" aria-labelledby="edit-preset-ground" aria-describedby="edit-desc-ground">
+            <svg class="edit-preset-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 14 5-6 4 4 3-3 6 5-9 5Z"/><path d="m3 14 9 5 9-5M12 19v3"/></svg>
+            <!-- Hidden image retained for the existing WASM thumbnail bridge. -->
+            <img id="edit-preview-ground" alt="" hidden>
+            <strong id="edit-preset-ground" data-en="Grass terrain">圆形草地</strong>
+            <span id="edit-desc-ground" class="edit-preset-desc" data-en="Add grass terrain or sculpt">新增草地与雕刻</span>
+          </button>
+          <button type="button" class="edit-preset" data-tile="grass" aria-pressed="true" aria-labelledby="edit-preset-grass" aria-describedby="edit-desc-grass">
+            <svg class="edit-preset-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 20c1-6-1-10-2-12 5 2 7 6 7 12M11 20c1-8 3-12 7-16-2 6-3 11-3 16M16 20c1-5 3-7 6-9-2 4-2 6-2 9"/></svg>
+            <!-- Hidden image retained for the existing WASM thumbnail bridge. -->
+            <img id="edit-preview-grass" alt="" hidden>
+            <strong id="edit-preset-grass" data-en="Grass">草丛</strong>
+            <span id="edit-desc-grass" class="edit-preset-desc" data-en="Paint grass on surfaces">沿地表刷草</span>
+          </button>
+          <button type="button" class="edit-preset" data-tile="flower" aria-pressed="false" aria-labelledby="edit-preset-flower" aria-describedby="edit-desc-flower">
+            <svg class="edit-preset-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 14v8m0-4c-3 0-5-2-5-4m5 6c3 0 5-2 5-4"/><path d="M12 4c-4-6-8 0-5 3-6 0-5 7 0 7 1 5 7 5 8 0 5 0 6-7 0-7 3-3-1-9-3-3Z"/><circle cx="11" cy="9" r="2"/></svg>
+            <!-- Hidden image retained for the existing WASM thumbnail bridge. -->
+            <img id="edit-preview-flower" alt="" hidden>
+            <strong id="edit-preset-flower" data-en="Flowers">花</strong>
+            <span id="edit-desc-flower" class="edit-preset-desc" data-en="Scatter flowers on surfaces">沿地表撒种</span>
+          </button>
+        </div>
+        <label id="edit-terrain-options" class="caption" hidden><span data-en="Terrain tool">地形工具</span>
+          <select id="edit-terrain-mode" class="input">
+            <option value="add" data-en="Add terrain">新增地面</option>
+            <option value="carve" data-en="Carve clay terrain">雕刻新增地形 · 挖土</option>
+            <option value="raise" data-en="Raise">抬高</option>
+            <option value="lower" data-en="Lower">压低</option>
+            <option value="flatten" data-en="Flatten">抹平</option>
+            <option value="smooth" data-en="Smooth">平滑</option>
+            <option value="move" data-en="Select and move">选择并拖动</option>
+          </select>
+        </label>
+        <label id="edit-ground-shape-row" class="caption" hidden><span data-en="Ground shape">地面形态</span>
+          <select id="edit-ground-shape" class="input">
+            <option value="round" data-en="Round mound">圆丘</option>
+            <option value="plateau" data-en="Plateau">平台</option>
+            <option value="ridge" data-en="Ridge">长脊</option>
+            <option value="dune" data-en="Dune">沙丘形</option>
+          </select>
+        </label>
+        <div class="edit-ranges">
+          <label id="edit-radius-row" class="edit-range caption"><span data-en="Radius">半径</span><input id="edit-radius" type="range" min="1" max="30" step="0.5" value="4"><output for="edit-radius" id="edit-radius-value">4</output></label>
+          <label id="edit-ground-radius-row" class="edit-range caption" hidden><span data-en="Radius">半径</span><input id="edit-ground-radius" type="range" min="0.25" max="30" step="0.25" value="1"><output for="edit-ground-radius" id="edit-ground-radius-value">1</output></label>
+          <label id="edit-ground-height-row" class="edit-range caption" hidden><span data-en="Height / depth">高度 / 深度</span><input id="edit-ground-height" type="range" min="0.1" max="8" step="0.05" value="0.25"><output for="edit-ground-height" id="edit-ground-height-value">0.25</output></label>
+          <label id="edit-strength-row" class="edit-range caption" hidden><span data-en="Brush strength">笔刷力度</span><input id="edit-strength" type="range" min="0.025" max="1" step="0.025" value="0.2"><output for="edit-strength" id="edit-strength-value">0.2</output></label>
+          <label id="edit-ground-distance-row" class="edit-range caption" hidden><span data-en="Distance">放置距离</span><input id="edit-ground-distance" type="range" min="2" max="80" step="0.5" value="12"><output for="edit-ground-distance" id="edit-ground-distance-value">12</output></label>
+          <label id="edit-density-row" class="edit-range caption" hidden><span data-en="Density">密度</span><input id="edit-density" type="range" min="1" max="20" step="1" value="4"><output for="edit-density" id="edit-density-value">4</output></label>
+        </div>
+        <div id="edit-status" class="caption" role="status"></div>
+      </section>
+
+      <section id="edit-properties" class="edit-pane edit-inspector" aria-labelledby="edit-inspector-title">
+        <h2 class="section-title" id="edit-inspector-title" data-en="Inspector">检查器</h2>
+        <div id="edit-region-tools"></div>
+        <div class="edit-selection-heading">
+          <div id="edit-selected" class="caption"></div>
+          <button id="edit-delete" class="btn mini" type="button" disabled title="删除所选 / Delete selected (Del)" aria-label="删除所选 / Delete selected (Del)"><svg class="edit-tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg><span data-en="Delete">删除</span><kbd aria-hidden="true">Del</kbd></button>
+        </div>
+        <div id="edit-selection-count" class="caption" role="status" aria-live="polite"></div>
+        <div id="edit-animation-panel" hidden></div>
+        <details id="portal-tools" hidden>
+          <summary data-en="Portal destinations">传送目的地</summary>
+          <label><span data-en="Portal">传送点</span> <select id="portal-source" class="input" style="width:100%"></select></label>
+          <label><span data-en="Destination">目的地</span> <select id="portal-destination" class="input" style="width:100%"></select></label>
+          <button id="portal-travel" class="btn mini" type="button" data-en="Travel">传送</button>
+        </details>
+        <p id="edit-transform-empty" class="edit-empty" data-en="Select an object to edit its transform.">选中物体后可编辑它的变换。</p>
+        <div id="edit-transform" role="group" aria-label="变换 / Transform" hidden>
+          <fieldset class="edit-vector">
+            <legend data-en="Position">位置</legend>
+            <label><span>X</span><input class="input" type="number" step="any" data-transform="position:0"></label>
+            <label><span>Y</span><input class="input" type="number" step="any" data-transform="position:1"></label>
+            <label><span>Z</span><input class="input" type="number" step="any" data-transform="position:2"></label>
+          </fieldset>
+          <fieldset class="edit-vector">
+            <legend data-en="Rotation (°)">旋转（°）</legend>
+            <label><span>X</span><input class="input" type="number" step="any" data-transform="rotation:0"></label>
+            <label><span>Y</span><input class="input" type="number" step="any" data-transform="rotation:1"></label>
+            <label><span>Z</span><input class="input" type="number" step="any" data-transform="rotation:2"></label>
+          </fieldset>
+          <fieldset class="edit-vector">
+            <legend data-en="Scale">缩放</legend>
+            <label><span>X</span><input class="input" type="number" step="any" data-transform="scale:0"></label>
+            <label><span>Y</span><input class="input" type="number" step="any" data-transform="scale:1"></label>
+            <label><span>Z</span><input class="input" type="number" step="any" data-transform="scale:2"></label>
+          </fieldset>
+        </div>
+        <label class="edit-row caption"><span data-en="Destination">目的地</span><input id="edit-destination" class="input" type="text" autocomplete="off" spellcheck="false" disabled></label>
+        <div class="edit-row edit-nodes-head">
+          <h3 class="section-title" id="edit-nodes-title" data-en="Placed nodes">已放置节点</h3>
+          <span id="edit-count" class="caption">0</span>
+        </div>
+        <div id="edit-node-list" role="group" aria-labelledby="edit-nodes-title"></div>
+      </section>
+      <div class="edit-foot edit-actions" role="toolbar" aria-label="场景操作 / Scene actions">
+        <div class="edit-save-row" title="项目保存 / Project save">
+          <span id="edit-save-state" data-state="idle"><span data-en="Awaiting edits">等待编辑</span></span>
+        </div>
+        <button id="edit-reset" class="btn" type="button" disabled title="重置地图编辑 / Reset map edits" data-en="Reset">重置</button>
+        <button id="edit-undo" class="btn" type="button" disabled data-en="Undo">撤销</button>
+        <button id="edit-import" class="btn" type="button"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7 9l5-5 5 5M5 20h14"/></svg><span data-en="Import">导入</span></button>
+        <button id="edit-export" class="btn" type="button"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span data-en="Export JSON">导出 JSON</span></button>
+        <button id="edit-steam-export" class="btn" type="button" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16v13H4zM9 4h6l1 3H8z"/><path d="M12 11v5M10 14l2 2 2-2"/></svg><span data-en="Export Steam patch">导出 Steam 补丁</span></button>
+        <button id="edit-steam-apply" class="btn primary" type="button" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg><span data-en="Apply to Steam">应用到 Steam</span></button>
+        <button id="edit-steam-restore" class="btn" type="button" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 3-6.2M4 4v4h4"/></svg><span data-en="Restore current map">还原当前地图</span></button>
+        <input id="edit-import-file" type="file" accept=".json,application/json" hidden>
+      </div>
+    </section>
+
+    <div id="wardrobe-overlay" class="wardrobe-overlay" role="dialog" aria-modal="true" aria-label="光崽衣柜 / Outfit viewer" hidden>
+      <iframe id="wardrobe-frame" title="光崽衣柜" loading="lazy"></iframe>
+      <button id="wardrobe-close" class="wardrobe-close" type="button" aria-label="返回编辑器 / Back" title="返回编辑器 / Back (Esc)"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5 8 12l7 7"/></svg></button>
+    </div>
+
+    <div id="edit-feedback" class="edit-feedback">
+      <section id="edit-operation" class="edit-feedback-card" aria-labelledby="edit-operation-title" hidden>
+        <div class="edit-feedback-head">
+          <h2 id="edit-operation-title" data-en="Scene operation">场景操作</h2>
+          <button id="edit-operation-close" class="btn" type="button" data-en="Close" hidden>关闭</button>
+        </div>
+        <p id="edit-operation-message" role="status"></p>
+        <progress id="edit-operation-progress" max="100" aria-labelledby="edit-operation-title" hidden></progress>
+      </section>
+      <div id="edit-toast" class="edit-feedback-card edit-toast" data-kind="info">
+        <p id="edit-toast-status" role="status"></p>
+        <p id="edit-toast-error" role="alert"></p>
+        <button id="edit-toast-close" class="btn" type="button" data-en="Close">关闭</button>
+      </div>
+    </div>
 
     <footer class="statusbar">
       <span class="msg" id="status-msg"></span>
@@ -178,7 +512,12 @@
   <div id="popover-root"></div>
 
   <script src="i18n.js"></script>
+  <script src="edit-feedback.js"></script>
+  <script src="export-sheet.js"></script>
+  <script src="keyframe-timeline.js"></script>
   <script src="camtrack.js"></script>
+  <script src="object-track.js"></script>
   <script type="module" src="boot.js"></script>
+  <script src="wardrobe-mode.js"></script>
 </body>
 </html>

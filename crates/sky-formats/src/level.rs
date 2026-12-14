@@ -7,6 +7,113 @@ use serde::{Deserialize, Serialize};
 use crate::tgcl::{Tgcl, Value};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesaturationEffect {
+    pub intensity: f32,
+    pub invert: f32,
+    pub luminance: [f32; 3],
+    /// World center and un-squared radius.
+    pub spheres: Vec<[f32; 4]>,
+}
+
+impl DesaturationEffect {
+    pub fn from_level(level: &Tgcl) -> Option<Self> {
+        let effect = level.objects_of("CameraDesaturationEffect")
+            .find(|node| node.bool("autoStart") == Some(true))?;
+        let intensity = effect.f32("intensityFloat").unwrap_or(1.0);
+        if !intensity.is_finite() || intensity <= 0.0 {
+            return None;
+        }
+        let spheres = effect.reference("saturationSpheresTransforms")
+            .and_then(|id| level.view(id))
+            .and_then(|clump| match clump.get("data") {
+                Some(Value::Refs(ids)) => Some(ids),
+                _ => None,
+            })
+            .into_iter()
+            .flatten()
+            .filter_map(|&id| {
+                let marker = level.view(id)?;
+                if marker.type_name() != "Marker" {
+                    return None;
+                }
+                let [x, y, z] = marker.floats::<3>("pos")?;
+                let [sx, sy, sz] = marker.floats::<3>("scale")?;
+                let radius = (sx * sx + sy * sy + sz * sz).sqrt();
+                let sphere = [x, y, z, radius];
+                (radius > 0.0 && sphere.iter().all(|x| x.is_finite())).then_some(sphere)
+            }).collect();
+        let [r, g, b] = effect.floats::<3>("customDesaturationLum")
+            .filter(|lum| lum.iter().all(|x| x.is_finite()))
+            .unwrap_or([0.299, 0.587, 0.114]);
+        Some(Self {
+            intensity: intensity.min(1.0),
+            invert: effect.f32("invert").filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0),
+            luminance: [r, g, b],
+            spheres,
+        })
+    }
+}
+
+/// Resolve the portal image and the shader's [offset U, offset V, scale U, scale V].
+pub fn portal_material(portal_type: u8, texture: &str, bounds: Option<[f32; 4]>) -> (String, [f32; 4]) {
+    const FULL: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    const THIRD: f32 = 1.0 / 3.0;
+    // Persistent.lua ImageRegions. Nintendo_CandleSpace explicitly names the defaults for types 1–7.
+    const REALMS: [&str; 7] = ["portaldawn", "portalday", "portalrain", "portalsunset", "portaldusk", "portalnight", "portalstorm"];
+    let mut image = texture.to_ascii_lowercase();
+    let crop = bounds.and_then(|[u0, v0, u1, v1]| {
+        ([u0, v0, u1, v1].iter().all(|x| x.is_finite()) && u1 > u0 && v1 > v0)
+            .then_some([u0, v0, u1 - u0, v1 - v0])
+    });
+    if portal_type == 10 && image == "portal" && crop.is_none() {
+        image = "portalwhite".to_owned();
+    }
+    if image.is_empty() {
+        if let Some(realm) = portal_type.checked_sub(1).and_then(|i| REALMS.get(i as usize)) {
+            image = (*realm).to_owned();
+        }
+    }
+    let region = |cell: usize| [(cell % 3) as f32 * THIRD, (cell / 3) as f32 * THIRD, THIRD, THIRD];
+    let (atlas, rect) = if let Some(cell) = REALMS.iter().position(|name| *name == image) {
+        ("portal", region(cell))
+    } else {
+        match image.as_str() {
+            "portalap" => ("portal", region(7)),
+            "portalprairie" | "portalcandlespace" => ("portal", region(8)),
+            "portalwhite" => ("portal", [0.5, 0.0, 0.6 - 0.5, 0.1]),
+            "portallp" => ("storyspaceportals", region(0)),
+            "portalaurora" => ("storyspaceportals", region(1)),
+            "portaldeer" => ("storyspaceportals", region(2)),
+            "portalmoomin" => ("storyspaceportals", region(3)),
+            "portaltwoembers" => ("storyspaceportals", region(4)),
+            "portalgo" => ("storyspaceportals", region(5)),
+            "portaltwoembers2" => ("storyspaceportals", region(7)),
+            "portalblank1" | "portalblank2" | "portalstoryspace" => ("storyspaceportals", region(8)),
+            _ => return (image, crop.unwrap_or(FULL)),
+        }
+    };
+    let [u, v, w, h] = crop.unwrap_or(FULL);
+    let [x, y, sx, sy] = rect;
+    (atlas.to_owned(), [x + u * sx, y + v * sy, w * sx, h * sy])
+}
+
+#[cfg(test)]
+#[test]
+fn portal_material_keeps_each_realm_in_its_own_region() {
+    let step = 1.0 / 3.0;
+    for (i, name) in ["PortalDawn", "PortalDay", "PortalRain", "PortalSunset", "PortalDusk", "PortalNight", "PortalStorm"].into_iter().enumerate() {
+        let want = ("portal".to_owned(), [(i % 3) as f32 * step, (i / 3) as f32 * step, step, step]);
+        assert_eq!(portal_material(i as u8 + 1, "", Some([0.0; 4])), want);
+        assert_eq!(portal_material(0, name, Some([0.0, 0.0, 1.0, 1.0])), want);
+    }
+    assert_eq!(portal_material(12, "PortalAP", None), ("portal".to_owned(), [step, 2.0 * step, step, step]));
+    let white = ("portal".to_owned(), [0.5, 0.0, 0.6 - 0.5, 0.1]);
+    assert_eq!(portal_material(10, "Portal", Some([0.5, 0.0, 0.6, 0.1])), white);
+    assert_eq!(portal_material(10, "Portal", Some([0.5, 0.0, 0.5, 0.1])), white);
+    assert_eq!(portal_material(0, "PortalDeer", None), ("storyspaceportals".to_owned(), [step * 2.0, 0.0, step, step]));
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ParamValue {
     Texture(String),
     Vec4([f32; 4]),
@@ -39,6 +146,35 @@ pub struct MeshInstance {
     /// Automatic BIN movement (RotateObject / MoveObjectAlongRail) driving this instance.
     #[serde(default)]
     pub motion: Vec<BinMotion>,
+    /// Per-object LOD switching (LevelMesh / Beamo `lodDists`, `lodPercents`, `lodEnables`).
+    #[serde(default)]
+    pub lod: LodParams,
+}
+
+/// Official per-object LOD settings. Reversed from the engine's field registration
+/// (sub_141046060): offsets +0x50 / +0x60 / +0x70, tool defaults "(-1, -1, -1)",
+/// "(15, 8, 1.5)", "(1, 1, 1)". Index i controls the switch to LOD i+1.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LodParams {
+    /// Switch distance in metres; negative = not used.
+    pub dists: [f32; 3],
+    /// Screen-size percentage below which LOD i+1 is used.
+    pub percents: [f32; 3],
+    pub enables: [bool; 3],
+}
+
+impl Default for LodParams {
+    fn default() -> Self { Self { dists: [-1.0; 3], percents: [15.0, 8.0, 1.5], enables: [true; 3] } }
+}
+
+impl LodParams {
+    /// Read from an object carrying the three Pod16 fields; defaults when absent.
+    pub fn from_object(o: &crate::tgcl::ObjView<'_>) -> Self {
+        let d = Self::default();
+        let take = |name: &str, fallback: [f32; 3]| o.floats::<4>(name).map_or(fallback, |v| [v[0], v[1], v[2]]);
+        let enables = take("lodEnables", [1.0; 3]);
+        Self { dists: take("lodDists", d.dists), percents: take("lodPercents", d.percents), enables: enables.map(|v| v != 0.0) }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +212,13 @@ impl ShaderParam {
     pub fn texture(params: &[ShaderParam], uniform: &str) -> Option<String> {
         params.iter().find(|p| p.uniform == uniform).and_then(|p| match &p.value {
             ParamValue::Texture(t) if !t.is_empty() => Some(t.clone()),
+            _ => None,
+        })
+    }
+    /// Borrowing variant of [Self::texture] for per-draw lookups.
+    pub fn texture_ref<'a>(params: &'a [ShaderParam], uniform: &str) -> Option<&'a str> {
+        params.iter().find(|p| p.uniform == uniform).and_then(|p| match &p.value {
+            ParamValue::Texture(t) if !t.is_empty() => Some(t.as_str()),
             _ => None,
         })
     }
@@ -121,29 +264,81 @@ fn read_params(items: Vec<Vec<(&str, &Value)>>) -> Vec<ShaderParam> {
 }
 
 pub fn mesh_instances(t: &Tgcl) -> Vec<MeshInstance> {
+    let trap_meshes: std::collections::HashSet<_> = t.objects_of("SoulTrap")
+        .filter(|trap| trap.bool("animateColor") == Some(true))
+        .flat_map(|trap| crate::motion::targets(trap, "meshes"))
+        .collect();
     t.objects_of("LevelMesh")
         .filter_map(|o| {
             let resource = o.str("resourceName")?.to_string();
             if resource.is_empty() {
                 return None;
             }
+            // useCustomShader = 0 selects the terrain material later.
+            let shader = if o.bool("useCustomShader").unwrap_or(true) { o.str("shaderName").unwrap_or("") } else { "" };
+            let mut params = read_params(o.structs("shaderParams"));
+            if trap_meshes.contains(&o.index) && matches!(shader, "DarkStone" | "DarkStoneNoBake" | "MeteorDarkStoneNoBake") {
+                // SoulTrap supplies these at initialization, even when BIN slots are empty.
+                for (uniform, value) in [
+                    ("u_normal", ParamValue::Texture("DarkstoneNorTex".into())),
+                    ("u_texSpots", ParamValue::Texture("DeerSpotSDF".into())),
+                    ("u_diffuseColor", ParamValue::Vec4([0.001, 0.001, 0.001, 0.003])),
+                    ("u_spotsColor", ParamValue::Vec4([0.0; 4])),
+                ] {
+                    params.retain(|param| param.uniform != uniform);
+                    params.push(ShaderParam { uniform: uniform.into(), value });
+                }
+            }
             Some(MeshInstance {
                 object: o.index,
                 name: o.obj.name.clone(),
                 resource,
-                // useCustomShader = 0: the engine draws it with the terrain
-                // material's shader (resolved by material id later); empty here.
-                shader: if o.bool("useCustomShader").unwrap_or(true) { o.str("shaderName").unwrap_or("").to_string() } else { String::new() },
+                shader: shader.into(),
                 transform: o.floats::<16>("transform").unwrap_or(IDENTITY),
                 enabled: o.bool("enabled").unwrap_or(true),
                 render: o.bool("render").unwrap_or(true),
                 material: o.u8("material").unwrap_or(0),
-                params: read_params(o.structs("shaderParams")),
+                params,
                 events: Vec::new(),
                 motion: Vec::new(),
+                lod: LodParams::from_object(&o),
             })
         })
         .collect()
+}
+
+/// Dark creatures (krill): body (CharDarkCreatureAnim, official Mesh material from
+/// Sky.exe sub_1413ECA00) and eye ball (SpUnitBall / UnlitColor). Their transforms
+/// and eye colour are driven every frame by `sky_render::dark_creature`.
+pub fn dark_creature_instances(t: &Tgcl) -> Vec<MeshInstance> {
+    let tex = |u: &str, name: &str| ShaderParam { uniform: u.into(), value: ParamValue::Texture(name.into()) };
+    let vec4 = |u: &str, v: [f32; 4]| ShaderParam { uniform: u.into(), value: ParamValue::Vec4(v) };
+    t.objects_of("DarkCreature").flat_map(|actor| {
+        let Some(params) = actor.reference("params").and_then(|p| t.view(p)) else { return Vec::new() };
+        let source = actor.floats::<16>("transform").unwrap_or(IDENTITY);
+        // Load: sizes = axis length × 1.5; Update: model axes × sizes × 0.125 (body), × 0.4 (eye).
+        let scaled = |k: f32| {
+            let mut m = source;
+            for axis in m[..12].chunks_exact_mut(4) { for c in &mut axis[..3] { *c *= 1.5 * k; } }
+            m
+        };
+        let enabled = params.bool("enabled").unwrap_or(true);
+        let base = |name: String, resource: &str, shader: &str, transform, params| MeshInstance {
+            object: actor.index, name, resource: resource.into(), shader: shader.into(), transform,
+            enabled, render: true, material: 0, params, events: Vec::new(), motion: Vec::new(), lod: LodParams::default(),
+        };
+        vec![
+            base(format!("Dark Creature {}", actor.index), "CharDarkCreatureAnim", "Mesh", scaled(0.125), vec![
+                tex("u_diffuse1Tex", "AvatarMaskBasicTex"), tex("u_diffuse2Tex", "AttribSimpleGlow"),
+                tex("u_lightTex", "AttribSimpleGlow"), tex("u_normTex", "UpNormal"),
+                vec4("u_diffuse1TexScale", [1.0, 0.0, 0.0, 0.0]), vec4("u_normTexScale", [0.0; 4]),
+            ]),
+            base(format!("Dark Creature Eye {}", actor.index), "SpUnitBall", "UnlitColor", scaled(0.4), vec![
+                tex("u_texture", "White"), vec4("u_diffuseColor", [0.0, 0.0, 0.0, 1.0]),
+                vec4("u_uvScroll", [0.0; 4]), vec4("u_uvOffset", [0.0; 4]),
+            ]),
+        ]
+    }).collect()
 }
 
 pub fn materials(t: &Tgcl) -> Vec<LevelMaterial> {
@@ -189,6 +384,7 @@ pub fn beamo_instances(t: &Tgcl, mats: &[LevelMaterial]) -> Vec<MeshInstance> {
                 params: mat.map(|m| m.params.clone()).unwrap_or_default(),
                 events: Vec::new(),
                 motion: Vec::new(),
+                lod: LodParams::from_object(&o),
             });
         }
     }

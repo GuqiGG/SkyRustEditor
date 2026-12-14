@@ -87,7 +87,7 @@ impl Bloom {
     #[allow(clippy::too_many_arguments)]
     fn pass(gl: &GL, program: &GlProgram, uniforms: &mut ProgramUniforms, vao: &WebGlVertexArrayObject,
         input: &web_sys::WebGlTexture, hi: [f32; 2], lo: [f32; 2], mix: f32, scalar: f32) {
-        gl.use_program(Some(&program.program));
+        crate::gl::use_program(&gl, Some(&program.program));
         uniforms.bind(gl, |_, data| {
             data.set("u_texSizeHi", &hi);
             data.set("u_texSizeLo", &lo);

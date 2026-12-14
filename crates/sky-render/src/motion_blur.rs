@@ -53,7 +53,7 @@ impl Accum {
         gl.disable(GL::CULL_FACE);
         gl.depth_mask(false);
         gl.color_mask(true, true, true, true);
-        gl.use_program(Some(&self.program));
+        crate::gl::use_program(&gl, Some(&self.program));
         gl.active_texture(GL::TEXTURE0);
         gl.bind_texture(GL::TEXTURE_2D, Some(src));
         gl.uniform1i(self.u_src.as_ref(), 0);

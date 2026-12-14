@@ -183,18 +183,18 @@ impl OfficialTonemap {
             p.upload(gl, &self.pass_buf);
         }
 
-        gl.use_program(Some(&prog.program));
+        crate::gl::use_program(&gl, Some(&prog.program));
         for (stage, b, _) in &prog.blocks {
             let slot = stage * SLOT_STRIDE + b.binding;
             match b.ref_name.as_str() {
                 "PerFrameUniforms" => {
-                    gl.bind_buffer_base(GL::UNIFORM_BUFFER, slot, Some(&self.frame_buf))
+                    crate::gl::bind_ubo_base(&gl, slot, Some(&self.frame_buf))
                 }
                 "PerPassUniforms" => {
-                    gl.bind_buffer_base(GL::UNIFORM_BUFFER, slot, Some(&self.pass_buf))
+                    crate::gl::bind_ubo_base(&gl, slot, Some(&self.pass_buf))
                 }
                 "PerObjectUniforms" => {
-                    gl.bind_buffer_base(GL::UNIFORM_BUFFER, slot, Some(&self.fs_obj))
+                    crate::gl::bind_ubo_base(&gl, slot, Some(&self.fs_obj))
                 }
                 _ => {}
             }

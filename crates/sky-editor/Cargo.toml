@@ -22,7 +22,7 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 console_error_panic_hook = "0.1"
 web-sys = { version = "0.3", features = [
-  "Window","Document","Element","HtmlElement","HtmlCanvasElement","HtmlInputElement","HtmlButtonElement","Node","NodeList","Text","DomTokenList","CssStyleDeclaration","DocumentFragment",
+  "Window","Document","Element","HtmlElement","HtmlCanvasElement","CanvasRenderingContext2d","TextMetrics","HtmlImageElement","HtmlInputElement","HtmlButtonElement","Node","NodeList","HtmlCollection","Text","DomTokenList","CssStyleDeclaration","DocumentFragment",
   "Event","EventTarget","MouseEvent","WheelEvent","KeyboardEvent","PointerEvent","FocusEvent","CustomEvent","CustomEventInit","AddEventListenerOptions",
   "Worker","WorkerOptions","WorkerType","MessageEvent","DedicatedWorkerGlobalScope","ErrorEvent",
   "File","FileList","Blob","FileSystemHandle","FileSystemHandleKind","FileSystemDirectoryHandle","FileSystemFileHandle","FileSystemGetFileOptions","FileSystemGetDirectoryOptions","FileSystemCreateWritableOptions","FileSystemWritableFileStream","StorageManager","Navigator","WorkerNavigator",

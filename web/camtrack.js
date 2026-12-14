@@ -13,19 +13,14 @@
   const h = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
   const en = () => window.skyLang === "en";
   const T = (zh, e) => (en() ? e : zh);
-  const fmt = (t) => { const m = Math.floor(t / 60), s = t - m * 60; return `${String(m).padStart(2, "0")}:${s.toFixed(1).padStart(4, "0")}`; };
+  const fmt = window.skyKeyframeTime;
 
   const ICON_CAM = `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6.5" width="13" height="11" rx="2.5"/><path d="M15.5 10.2l4.6-2.6a.8.8 0 0 1 1.2.7v7.4a.8.8 0 0 1-1.2.7l-4.6-2.6z"/><circle cx="9" cy="12" r="2.4"/></svg>`;
-  const ICON_PLAY = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.4-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>`;
-  const ICON_PAUSE = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>`;
-  const ICON_KEY = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3.5l8.5 8.5-8.5 8.5L3.5 12z"/><path d="M12 8.5v7M8.5 12h7" stroke-linecap="round"/></svg>`;
-  const ICON_DEL = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>`;
   const ICON_EXPORT = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7.5 8.5L12 4l4.5 4.5M5 15v3.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V15"/></svg>`;
-  const ICON_LOOP = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3l3 3-3 3"/><path d="M4 12V9a3 3 0 0 1 3-3h13M7 21l-3-3 3-3"/><path d="M20 12v3a3 3 0 0 1-3 3H4"/></svg>`;
 
   // ---------------------------------------------------------------- state
   const st = { keys: [], dur: 10, t: 0, playing: false, loop: false, sel: -1, open: false, exporting: null, last: 0 };
-  const storeKey = () => `sky.camtrack.${window.skyCam ? window.skyCam.level() : ""}`;
+  const storeKey = () => `${window.skyProjectId ? `sky.project.${window.skyProjectId}.` : ""}sky.camtrack.${window.skyCam ? window.skyCam.level() : ""}`;
   const save = () => { try { localStorage.setItem(storeKey(), JSON.stringify({ keys: st.keys, dur: st.dur })); } catch (_) {} };
   const load = () => {
     try {
@@ -73,72 +68,29 @@
   const toggle = h("button", "ct-toggle", ICON_CAM);
   toggle.setAttribute("aria-label", "运镜");
   toggle.title = "运镜 / 关键帧（I 添加关键帧）";
-  const panel = h("div", "ct-panel");
-  const bar = h("div", "ct-bar");
-  const bPlay = h("button", "ct-btn", ICON_PLAY);
-  const bKey = h("button", "ct-btn ct-accent", ICON_KEY);
-  const bDel = h("button", "ct-btn", ICON_DEL);
-  const bLoop = h("button", "ct-btn", ICON_LOOP);
-  const time = h("span", "ct-time", "00:00.0");
-  const durWrap = h("label", "ct-dur");
-  const durIn = h("input");
-  durIn.type = "number"; durIn.min = "1"; durIn.max = "600"; durIn.step = "1";
-  durWrap.append(h("span", "", "时长"), durIn, h("span", "", "s"));
   const bExport = h("button", "ct-export", `${ICON_EXPORT}<span>导出</span>`);
-  bar.append(bPlay, bKey, bDel, bLoop, time, h("span", "ct-sp"), durWrap, bExport);
-  const track = h("div", "ct-track");
-  const ruler = h("div", "ct-ruler");
-  const lane = h("div", "ct-lane");
-  const curve = h("div", "ct-fill");
-  const head = h("div", "ct-head");
-  lane.append(curve);
-  track.append(ruler, lane, head);
-  panel.append(bar, track);
+  const { panel, render, renderTime, layoutRuler, cancelDrag } = window.skyKeyframeTimeline(st, {
+    active: () => st.open && !st.exporting && !document.querySelector("#object-track.open"),
+    canDelete: () => st.sel >= 0,
+    select: i => { st.sel = i; st.playing = false; seek(st.keys[i].t); },
+    seek: t => { st.playing = false; st.sel = -1; seek(t); },
+    drag: (i, t) => { st.keys[i].t = t; seek(t); },
+    drop: () => save(),
+    play: () => play(!st.playing), record: addKey, remove: delKey,
+    loop: () => { st.loop = !st.loop; render(); },
+    duration: d => {
+      const k = d / st.dur;
+      st.keys.forEach(key => key.t *= k);
+      st.t *= k; st.dur = d; save(); layoutRuler(); render();
+    },
+    render: () => { bExport.disabled = st.keys.length < 2; }
+  }, { extra: bExport });
   root.append(panel, toggle);
 
   const titles = () => {
-    bPlay.title = T("播放 / 暂停（空格以外：P）", "Play / pause (P)");
-    bKey.title = T("在播放头处添加关键帧（I）", "Add keyframe at playhead (I)");
-    bDel.title = T("删除选中的关键帧（Delete）", "Delete selected keyframe (Delete)");
-    bLoop.title = T("循环播放", "Loop");
-    durWrap.firstChild.textContent = T("时长", "Length");
     bExport.lastChild.textContent = T("导出", "Export");
     toggle.title = T("运镜 / 关键帧（I 添加关键帧）", "Camera keyframes (I to add)");
   };
-
-  function layoutRuler() {
-    ruler.innerHTML = "";
-    const step = st.dur <= 12 ? 1 : st.dur <= 30 ? 2 : st.dur <= 90 ? 5 : 10;
-    for (let s = 0; s <= st.dur + 1e-6; s += step) {
-      const tick = h("span", "ct-tick", `<i></i><b>${s}s</b>`);
-      tick.style.left = `${(s / st.dur) * 100}%`;
-      ruler.append(tick);
-    }
-  }
-  function render() {
-    lane.querySelectorAll(".ct-key").forEach((e) => e.remove());
-    st.keys.forEach((k, i) => {
-      const d = h("button", "ct-key" + (i === st.sel ? " sel" : ""));
-      d.style.left = `${(k.t / st.dur) * 100}%`;
-      d.title = `${fmt(k.t)}`;
-      d.addEventListener("pointerdown", (e) => startKeyDrag(e, i));
-      lane.append(d);
-    });
-    const ts = st.keys.map((k) => k.t);
-    if (ts.length > 1) {
-      const lo = Math.min(...ts), hi = Math.max(...ts);
-      curve.style.left = `${(lo / st.dur) * 100}%`;
-      curve.style.width = `${((hi - lo) / st.dur) * 100}%`;
-      curve.style.opacity = "1";
-    } else curve.style.opacity = "0";
-    head.style.left = `${(st.t / st.dur) * 100}%`;
-    time.textContent = `${fmt(st.t)} / ${fmt(st.dur)}`;
-    bPlay.innerHTML = st.playing ? ICON_PAUSE : ICON_PLAY;
-    bLoop.classList.toggle("on", st.loop);
-    bDel.disabled = st.sel < 0;
-    bExport.disabled = st.keys.length < 2;
-    durIn.value = String(st.dur);
-  }
 
   // ---------------------------------------------------------------- actions
   function addKey() {
@@ -159,7 +111,6 @@
     st.keys.splice(st.sel, 1);
     st.sel = -1; save(); render();
   }
-  function pulse(el) { el.classList.remove("pulse"); void el.offsetWidth; el.classList.add("pulse"); }
   function play(on) {
     if (on && st.keys.length < 1) return;
     st.playing = on;
@@ -171,23 +122,6 @@
   }
   function seek(t) { st.t = Math.max(0, Math.min(st.dur, t)); apply(st.t); render(); }
 
-  function laneTime(e) { const r = lane.getBoundingClientRect(); return ((e.clientX - r.left) / r.width) * st.dur; }
-  function startKeyDrag(e, i) {
-    e.stopPropagation(); e.preventDefault();
-    st.sel = i; play(false);
-    const move = (ev) => { st.keys[i].t = Math.max(0, Math.min(st.dur, laneTime(ev))); st.t = st.keys[i].t; render(); };
-    const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); save(); apply(st.t); };
-    window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
-    render();
-  }
-  track.addEventListener("pointerdown", (e) => {
-    if (e.target.closest(".ct-key")) return;
-    play(false); st.sel = -1; seek(laneTime(e));
-    const move = (ev) => seek(laneTime(ev));
-    const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
-    window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
-  });
-
   toggle.addEventListener("click", () => {
     st.open = !st.open;
     root.classList.toggle("open", st.open);
@@ -195,28 +129,9 @@
     if (ed) ed.classList.toggle("ct-open", st.open);
     toggle.setAttribute("aria-pressed", st.open ? "true" : "false");
     if (st.open) { load(); layoutRuler(); render(); }
-    else play(false);
-  });
-  bPlay.addEventListener("click", () => play(!st.playing));
-  bKey.addEventListener("click", addKey);
-  bDel.addEventListener("click", delKey);
-  bLoop.addEventListener("click", () => { st.loop = !st.loop; render(); });
-  durIn.addEventListener("change", () => {
-    const d = Math.max(1, Math.min(600, parseFloat(durIn.value) || st.dur));
-    const k = d / st.dur;
-    st.keys.forEach((key) => (key.t *= k)); // keep the shot, stretch timing
-    st.t *= k; st.dur = d; save(); layoutRuler(); render();
+    else { cancelDrag(); play(false); }
   });
   bExport.addEventListener("click", openExport);
-
-  window.addEventListener("keydown", (e) => {
-    if (!st.open || st.exporting) return;
-    const tag = (e.target && e.target.tagName) || "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.code === "KeyI") { e.preventDefault(); addKey(); }
-    else if (e.code === "KeyP") { e.preventDefault(); play(!st.playing); }
-    else if ((e.code === "Delete" || e.code === "Backspace") && st.sel >= 0) { e.preventDefault(); delKey(); }
-  });
 
   function tick(now) {
     const dt = Math.min(0.1, (now - st.last) / 1000);
@@ -225,8 +140,7 @@
       st.t += dt;
       if (st.t >= st.dur) { if (st.loop) st.t %= st.dur; else { st.t = st.dur; st.playing = false; } }
       apply(st.t);
-      head.style.left = `${(st.t / st.dur) * 100}%`;
-      time.textContent = `${fmt(st.t)} / ${fmt(st.dur)}`;
+      renderTime();
       if (!st.playing) render();
     }
     requestAnimationFrame(tick);

@@ -11,8 +11,25 @@ pub mod protocol;
 pub mod vfs;
 pub mod viewport;
 pub mod worker;
+mod avatar;
+mod candles;
 mod vegetation;
+mod motes;
+mod krill;
+mod winged_light;
 mod walk;
+mod watermark;
+mod travel;
+mod placement;
+mod clipboard;
+mod edit_assets;
+mod import_assets;
+mod model_import;
+mod edit_ghost;
+mod edit_material;
+mod edit_thumbnails;
+mod edit_travel;
+pub mod region_overlay;
 
 use wasm_bindgen::prelude::*;
 
@@ -46,6 +63,7 @@ pub fn cam_set(x: f32, y: f32, z: f32, yaw: f32, pitch: f32, roll: f32) {
     let a = app::app();
     let mut a = a.borrow_mut();
     a.cam.place(glam::Vec3::new(x, y, z), yaw, pitch, if roll.is_finite() { roll } else { 0.0 });
+    a.cam.timeline_pose = true;
 }
 
 /// Vertical field of view in degrees.

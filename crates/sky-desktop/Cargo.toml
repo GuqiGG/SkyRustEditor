@@ -4,7 +4,21 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+glam.workspace = true
+libloading = "0.8.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde_json.workspace = true
+sha2 = "0.10"
+sky-assets.workspace = true
+sky-core.workspace = true
+sky-formats.workspace = true
+sky-render.workspace = true
+sky-spirv.workspace = true
 rfd = "0.18.0"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 tao = "0.37.2"
+tiny_http = "0.12.0"
 winreg = "0.56.0"
 wry = "0.57.2"
+zip = { version = "4.6", default-features = false, features = ["deflate"] }

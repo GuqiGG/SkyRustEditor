@@ -8,16 +8,18 @@ use crate::{
     camera::{aabb_visible, frustum_planes, Camera},
     gl,
     official::{fill_frame, Environment, GlProgram, ProgramUniforms},
-    payload::VegetationData,
+    flowers::FlowerBarn,
+    payload::{TerrainData, VegetationData},
 };
 
 pub const GRASS: &str = "GrassBlade";
 pub const FLOWER: &str = "Flower";
-pub const WIND_TEXTURE: &str = "Noise2Ch";
+/// Global `u_windPattern` (Sky.exe sub_14148DF80 binds GrassNorTex1).
+pub const WIND_TEXTURE: &str = "GrassNorTex1";
 
 pub fn required_shaders(data: &VegetationData) -> Vec<String> {
     [(GRASS, data.tiles.iter().any(|tile| !tile.grass.is_empty())),
-        (FLOWER, data.flower_patches > 0)]
+        (FLOWER, data.tiles.iter().any(|tile| !tile.flowers.is_empty()))]
         .into_iter().filter(|(_, present)| *present).map(|(name, _)| name.to_owned()).collect()
 }
 
@@ -36,11 +38,22 @@ struct Plants {
     flower: bool,
     stride: i32,
     attributes: Vec<(u32, i32, u32, i32)>,
+    /// Runtime-grown FlowerPatch points (official 32-byte layout), re-uploaded each frame.
+    barn: Option<FlowerBarn>,
+    points: i32,
 }
 
 impl Plants {
     fn build(gl: &GL, data: &VegetationData, program: &GlProgram, flower: bool) -> Result<Self, String> {
-        let stride = if flower { 44 } else { 24 };
+        Self::build_layout(gl, data, program, flower, None)
+    }
+
+    fn build_barn(gl: &GL, barn: FlowerBarn, program: &GlProgram) -> Result<Self, String> {
+        Self::build_layout(gl, &VegetationData::default(), program, true, Some(barn))
+    }
+
+    fn build_layout(gl: &GL, data: &VegetationData, program: &GlProgram, flower: bool, barn: Option<FlowerBarn>) -> Result<Self, String> {
+        let stride = if barn.is_some() { crate::flowers::STRIDE as i32 } else if flower { 44 } else { 24 };
         let mut tiles = Vec::new();
         let mut packed = Vec::new();
         for tile in &data.tiles {
@@ -54,7 +67,11 @@ impl Plants {
             });
             packed.extend_from_slice(bytes);
         }
-        let layout = if flower {
+        let layout = if barn.is_some() {
+            // PC FlowerBarn layout (Sky.exe sub_14121FF00 vertex format).
+            &[(1, 3, GL::FLOAT, 0), (24, 4, GL::UNSIGNED_BYTE, 12), (2, 4, GL::UNSIGNED_BYTE, 16),
+                (3, 4, GL::BYTE, 20), (13, 4, GL::UNSIGNED_BYTE, 24), (14, 4, GL::UNSIGNED_BYTE, 28)][..]
+        } else if flower {
             &[(1, 3, GL::FLOAT, 0), (24, 4, GL::FLOAT, 12), (2, 4, GL::UNSIGNED_BYTE, 28),
                 (3, 4, GL::BYTE, 32), (13, 4, GL::UNSIGNED_BYTE, 36), (14, 4, GL::UNSIGNED_BYTE, 40)][..]
         } else {
@@ -68,7 +85,7 @@ impl Plants {
         let uniforms = ProgramUniforms::new(gl, program)?;
         let vao = gl::vao(gl);
         let buffer = gl::buffer_u8(gl, GL::ARRAY_BUFFER, &packed);
-        Ok(Self { vao, buffer, uniforms, tiles, flower, stride, attributes })
+        Ok(Self { vao, buffer, uniforms, tiles, flower, stride, attributes, barn, points: 0 })
     }
 
     fn bind_attributes(&self, gl: &GL, first: i32) {
@@ -94,8 +111,15 @@ pub struct Vegetation {
 }
 
 impl Vegetation {
-    pub fn build(gl: &GL, data: &VegetationData, programs: &HashMap<String, GlProgram>) -> Result<Option<Self>, String> {
+    /// `terrain`: grow the payload's FlowerPatch volumes on it (official FlowerBarn).
+    pub fn build(gl: &GL, data: &VegetationData, programs: &HashMap<String, GlProgram>, terrain: Option<&TerrainData>) -> Result<Option<Self>, String> {
         let mut plants = Vec::new();
+        if let (Some(terrain), Some(program)) = (terrain, programs.get(FLOWER)) {
+            if let Some(barn) = FlowerBarn::build(terrain, &data.patches) {
+                web_sys::console::log_1(&format!("flowers: {} patches, {} initial points", data.patches.len(), barn.point_count()).into());
+                plants.push(Plants::build_barn(gl, barn, program)?);
+            }
+        }
         for name in required_shaders(data) {
             let batch = programs.get(&name).ok_or_else(|| format!("{name}: official shader unavailable"))
                 .and_then(|program| Plants::build(gl, data, program, name == FLOWER));
@@ -146,7 +170,8 @@ impl Vegetation {
         let mut triangles = 0;
         for batch in &mut self.plants {
             let program = &programs[if batch.flower { FLOWER } else { GRASS }];
-            gl.use_program(Some(&program.program));
+            crate::gl::use_program(&gl, Some(&program.program));
+            program.bind_render_options(gl);
             batch.uniforms.bind(gl, |name, block| match name {
                 "PerFrameUniforms" => {
                     fill_frame(block, cam, env, time, size.0 as f32, size.1 as f32);
@@ -167,6 +192,17 @@ impl Vegetation {
             }
             gl.bind_vertex_array(Some(&batch.vao));
             gl.bind_buffer(GL::ARRAY_BUFFER, Some(&batch.buffer));
+            if let Some(barn) = batch.barn.as_mut() {
+                let bytes = barn.update(cam.position, cam.forward(), &frustum);
+                batch.points = (bytes.len() / crate::flowers::STRIDE) as i32;
+                if batch.points > 0 {
+                    gl.buffer_data_with_u8_array(GL::ARRAY_BUFFER, bytes, GL::DYNAMIC_DRAW);
+                    batch.bind_attributes(gl, 0);
+                    gl.draw_arrays(GL::POINTS, 0, batch.points);
+                    calls += 1;
+                }
+                continue;
+            }
             if batch.flower { batch.bind_attributes(gl, 0); }
             let limit: f32 = if batch.flower { 110.0 } else { 55.0 };
             for tile in &batch.tiles {

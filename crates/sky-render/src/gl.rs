@@ -9,6 +9,7 @@ pub struct Caps {
     pub bptc: bool,
     pub rgtc: bool,
     pub s3tc: bool,
+    pub etc: bool,
     pub parallel_compile: bool,
     pub timer_query: bool,
     pub anisotropy: Option<f32>,
@@ -41,6 +42,7 @@ pub fn detect_caps(gl: &GL) -> Caps {
         bptc: has("EXT_texture_compression_bptc"),
         rgtc: has("EXT_texture_compression_rgtc"),
         s3tc: has("WEBGL_compressed_texture_s3tc"),
+        etc: has("WEBGL_compressed_texture_etc"),
         parallel_compile: has("KHR_parallel_shader_compile"),
         timer_query: has("EXT_disjoint_timer_query_webgl2"),
         anisotropy,
@@ -146,4 +148,75 @@ pub fn context(canvas: &web_sys::HtmlCanvasElement) -> Result<GL, String> {
         .ok_or_else(|| "this browser or GPU does not provide WebGL2".to_string())?
         .dyn_into::<GL>()
         .map_err(|_| "context is not WebGL2".to_string())
+}
+
+// ---------- Redundant-state cache ----------
+// Every WebGL call crosses wasm→JS→browser validation→GPU-process queue; most of a
+// frame's CPU time was re-setting state that was already current. These wrappers skip a
+// call when the same object is already bound. They track one context at a time and reset
+// when called with another (the thumbnail renderer owns a second context), so all binds of
+// these kinds must go through here.
+use std::cell::RefCell;
+
+
+#[derive(Default)]
+struct StateCache {
+    ctx: Option<GL>,
+    program: Option<WebGlProgram>,
+    /// Indexed UNIFORM_BUFFER bindings: buffer, offset, size (-1/-1 = whole buffer).
+    ubo: Vec<Option<(WebGlBuffer, i32, i32)>>,
+}
+
+thread_local! { static STATE: RefCell<StateCache> = RefCell::new(StateCache::default()); }
+
+fn with_state<R>(gl: &GL, f: impl FnOnce(&mut StateCache) -> R) -> R {
+    STATE.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if s.ctx.as_ref() != Some(gl) {
+            *s = StateCache { ctx: Some(gl.clone()), ..StateCache::default() };
+        }
+        f(&mut s)
+    })
+}
+
+/// Forget cached bindings (e.g. after code outside these wrappers touched them).
+pub fn invalidate_state() { STATE.with(|cell| *cell.borrow_mut() = StateCache::default()); }
+
+pub fn use_program(gl: &impl AsRef<GL>, program: Option<&WebGlProgram>) {
+    let gl = gl.as_ref();
+    let skip = with_state(gl, |s| {
+        if s.program.as_ref() == program { return true; }
+        s.program = program.cloned();
+        false
+    });
+    if !skip { gl.use_program(program); }
+}
+
+fn ubo_cached(gl: &GL, slot: u32, entry: (&WebGlBuffer, i32, i32)) -> bool {
+    with_state(gl, |s| {
+        let slot = slot as usize;
+        if s.ubo.len() <= slot { s.ubo.resize(slot + 1, None); }
+        if s.ubo[slot].as_ref().is_some_and(|(b, o, n)| b == entry.0 && *o == entry.1 && *n == entry.2) { return true; }
+        s.ubo[slot] = Some((entry.0.clone(), entry.1, entry.2));
+        false
+    })
+}
+
+pub fn bind_ubo_range(gl: &impl AsRef<GL>, slot: u32, buffer: &WebGlBuffer, offset: i32, size: i32) {
+    let gl = gl.as_ref();
+    if !ubo_cached(gl, slot, (buffer, offset, size)) {
+        gl.bind_buffer_range_with_i32_and_i32(GL::UNIFORM_BUFFER, slot, Some(buffer), offset, size);
+    }
+}
+
+pub fn bind_ubo_base(gl: &impl AsRef<GL>, slot: u32, buffer: Option<&WebGlBuffer>) {
+    let gl = gl.as_ref();
+    let Some(buffer) = buffer else {
+        with_state(gl, |s| if let Some(e) = s.ubo.get_mut(slot as usize) { *e = None; });
+        gl.bind_buffer_base(GL::UNIFORM_BUFFER, slot, None);
+        return;
+    };
+    if !ubo_cached(gl, slot, (buffer, -1, -1)) {
+        gl.bind_buffer_base(GL::UNIFORM_BUFFER, slot, Some(buffer));
+    }
 }

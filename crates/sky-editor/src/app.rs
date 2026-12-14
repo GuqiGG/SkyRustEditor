@@ -10,8 +10,8 @@ use glam::{Mat4, Vec3};
 use js_sys::{Object, Reflect};
 use sky_assets::{AssetIndex, LevelEntry};
 use sky_formats::level::ParamValue;
-use sky_render::payload::ObjectRow;
-use sky_render::official::{self, Environment, GlProgram, OfficialTerrain, UboData};
+use sky_render::payload::{MapMarker, ObjectRow};
+use sky_render::official::{self, Environment, GlProgram, OfficialTerrain, TerrainUniforms};
 use sky_render::preview::{Layer, LevelGpu, PreviewRenderer, LAYERS};
 use sky_render::target::SceneTarget;
 use wasm_bindgen::prelude::*;
@@ -23,7 +23,7 @@ use crate::dom::*;
 use crate::pool::Pool;
 use crate::protocol::*;
 use crate::viewport::CameraCtl;
-use crate::{persist, viewport};
+use crate::{persist, travel, viewport};
 
 pub const ROW_H: f64 = 26.0;
 
@@ -44,12 +44,21 @@ pub struct App {
     pub index: Option<AssetIndex>,
     pub gl: GL,
     pub renderer: PreviewRenderer,
+    pub placement: crate::placement::Placement,
+    pub edit_catalog: crate::edit_assets::AssetCatalog,
+    edit_material_scan_started: bool,
+    pub edit_assets: crate::edit_assets::EditAssets,
+    pub imported_assets: crate::import_assets::ImportedAssets,
+    pub edit_primitives: Option<sky_render::edit_primitives::EditPrimitives>,
+    pub edit_travel: crate::edit_travel::TravelState,
+    pub placed_blocks: Option<sky_render::placed_blocks::PlacedBlocks>,
     pub level: Option<LevelGpu>,
     pub level_entry: Option<LevelEntry>,
     pub rows: Vec<ObjectRow>,
     /// object index → mesh instance index
     pub instance_of_object: HashMap<u32, u32>,
     pub generation: u32,
+    pub menu_scene: bool,
     pub cam: CameraCtl,
     pub selected_object: Option<u32>,
     pub load: LoadState,
@@ -60,7 +69,10 @@ pub struct App {
     pub target: SceneTarget,
     pub sem: serde_json::Value,
     pub programs: HashMap<String, GlProgram>,
+    program_cache_legacy: Option<bool>,
     pub program_errors: Vec<String>,
+    /// Wardrobe / Sky Kid state (outfit, action packs, playback).
+    pub avatar: crate::avatar::AvatarState,
     pub official_terrain: Option<OfficialTerrain>,
     pub official_sky: Option<sky_render::sky::OfficialSky>,
     pub official_clouds: Option<sky_render::clouds::OfficialClouds>,
@@ -71,7 +83,18 @@ pub struct App {
     pub level_titles: std::collections::HashMap<String, String>,
     /// Shoreline foam ribbons (official OceanFoamLine program).
     pub foam: Option<sky_render::foam::FoamLines>,
+    pub portals: Option<sky_render::portal::Portals>,
+    portal_targets: BTreeMap<String, String>,
+    pub auto_travel: bool,
+    pub flames: Option<sky_render::flame::FlameRenderer>,
+    /// Butterflies (SpawnMotes, official MoteAnim).
+    pub motes: Option<sky_render::motes::Motes>,
+    /// Dark creatures with their body / eye instance indices, and last frame's spotlights.
+    pub krill: Vec<(sky_render::dark_creature::DarkCreature, Option<usize>, Option<usize>)>,
+    pub krill_lights: Vec<sky_render::light_tiles::EditorLight>,
     /// Grass blades and flowers (official GrassBlade / Flower programs).
+    /// Plant nodes the current FlowerBarn was built from; `None` forces a rebuild.
+    pub vegetation_key: Option<Vec<[f32; 10]>>,
     pub vegetation: Option<sky_render::vegetation::Vegetation>,
     /// Draw grass and flowers (layers panel 草花 switch, persisted).
     pub show_vegetation: bool,
@@ -83,13 +106,14 @@ pub struct App {
     pub time_hour: Option<f32>,
     /// Render resolution multiplier (0.5–2.0), persisted.
     pub render_scale: f32,
+    pub bodycam_preset: i32,
     /// Walk mode collision (terrain + static opaque models) and character.
     pub collision: crate::walk::CollisionWorld,
     pub walker: Option<crate::walk::Walker>,
     /// Official bloom (BloomDownOld / BloomUpOld) on the HDR scene.
     pub bloom: Option<sky_render::bloom::Bloom>,
     pub env: Option<Environment>,
-    pub frame_ubo: Option<UboData>,
+    pub frame_ubo: TerrainUniforms,
     pub terrain_textures: HashMap<String, web_sys::WebGlTexture>,
     pub black: web_sys::WebGlTexture,
     /// 1x1 white texel. The official tonemap's `u_lensLUT` is an identity
@@ -113,7 +137,7 @@ pub fn app() -> Rc<RefCell<App>> {
 }
 
 fn screen(name: &str) {
-    for s in ["screen-import", "screen-progress", "screen-maps", "screen-editor"] {
+    for s in ["screen-import", "screen-progress", "screen-title", "screen-maps", "screen-editor"] {
         show(s, s == name);
     }
 }
@@ -129,8 +153,11 @@ pub fn start() -> Result<(), String> {
     let pool = Pool::new(workers)?;
     let canvas: web_sys::HtmlCanvasElement = by_id("canvas").unchecked_into();
     let gl = sky_render::gl::context(&canvas)?;
-    let renderer = PreviewRenderer::new(&gl)?;
+    let mut renderer = PreviewRenderer::new(&gl)?;
+    renderer.show_events = dom::url_param("activities").as_deref() != Some("0");
     let target = SceneTarget::new(&gl)?;
+    let placed_blocks = sky_render::placed_blocks::PlacedBlocks::new(&gl)
+        .map_err(|e| log(&format!("placement preview: {e}"))).ok();
     let black = official::solid_texture(&gl, [0, 0, 0, 0]);
     let white = official::solid_texture(&gl, [255, 255, 255, 255]);
     let cube = official::solid_cube(&gl, [128, 128, 128, 255]);
@@ -139,13 +166,22 @@ pub fn start() -> Result<(), String> {
         pool,
         source: None,
         index: None,
-        gl,
+        gl: gl.clone(),
         renderer,
+        placement: Default::default(),
+        edit_primitives: sky_render::edit_primitives::EditPrimitives::new(&gl).ok(),
+        edit_catalog: Default::default(),
+        edit_material_scan_started: false,
+        edit_assets: Default::default(),
+        imported_assets: Default::default(),
+        edit_travel: Default::default(),
+        placed_blocks,
         level: None,
         level_entry: None,
         rows: vec![],
         instance_of_object: HashMap::new(),
         generation: 0,
+        menu_scene: false,
         cam: CameraCtl::default(),
         selected_object: None,
         load: LoadState::default(),
@@ -155,7 +191,9 @@ pub fn start() -> Result<(), String> {
         target,
         sem: official::semantics(),
         programs: HashMap::new(),
+        program_cache_legacy: None,
         program_errors: vec![],
+        avatar: Default::default(),
         official_terrain: None,
         official_sky: None,
         official_clouds: None,
@@ -163,6 +201,14 @@ pub fn start() -> Result<(), String> {
         official_models: Default::default(),
         level_titles: Default::default(),
         foam: None,
+        portals: None,
+        portal_targets: BTreeMap::new(),
+        auto_travel: true,
+        flames: None,
+        motes: None,
+        krill: Vec::new(),
+        krill_lights: Vec::new(),
+        vegetation_key: None,
         vegetation: None,
         bloom: None,
         show_vegetation: local_get("sky.grass").as_deref() != Some("0"),
@@ -171,9 +217,11 @@ pub fn start() -> Result<(), String> {
         time_hour: None,
         collision: Default::default(),
         walker: None,
+        bodycam_preset: local_get("sky.bodycamPreset").and_then(|v| v.parse().ok())
+            .filter(|v| (0..=3).contains(v)).unwrap_or(0),
         render_scale: local_get("sky.renderScale").and_then(|v| v.parse().ok()).filter(|v: &f32| (0.25..=2.0).contains(v)).unwrap_or(1.0),
         env: None,
-        frame_ubo: None,
+        frame_ubo: TerrainUniforms::default(),
         terrain_textures: HashMap::new(),
         black,
         white,
@@ -186,19 +234,24 @@ pub fn start() -> Result<(), String> {
     wire_import();
     wire_editor();
     viewport::wire(&canvas);
+    crate::placement::wire();
+    crate::model_import::wire();
     viewport::start_loop();
 
     // Dev-only source: the local dev server serves a game directory at /__assets/.
     let search = dom::window().location().search().unwrap_or_default();
-    if search.contains("dev=1") {
+    if dom::url_param("dev").as_deref() == Some("1") && dom::url_param("setup").as_deref() != Some("1") {
         let src = Object::new();
         let _ = Reflect::set(&src, &"kind".into(), &"http".into());
-        let _ = Reflect::set(&src, &"base".into(), &"/__assets/".into());
+        let import_id = web_sys::UrlSearchParams::new_with_str(&search).ok().and_then(|p| p.get("legacy"));
+        let base = import_id.filter(|id| !id.is_empty() && id.len() <= 40 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .map_or_else(|| "/__assets/".to_string(), |id| format!("/__legacy/{id}/"));
+        let _ = Reflect::set(&src, &"base".into(), &base.into());
         spawn_local(use_source(src.into()));
         return Ok(());
     }
 
-    screen("screen-import");
+    screen("screen-title");
     spawn_local(async {
         if let Some(h) = persist::load_handle().await {
             show("btn-resume", true);
@@ -216,13 +269,27 @@ pub fn start() -> Result<(), String> {
 fn show_import_error(title: &str, body: &str, detail: &str) {
     screen("screen-import");
     show("import-error", true);
+    show("project-import-back", project_id().is_some());
     set_text("import-error-title", title);
     set_text("import-error-body", body);
     set_text("import-error-detail", detail);
 }
 
 fn wire_import() {
-    on(&by_id("btn-pick"), "click", |_: MouseEvent| pick_directory());
+    on(&by_id("btn-pick"), "click", |_: MouseEvent| {
+        let w = dom::window();
+        if w.location().hostname().as_deref() == Ok("sky.localhost") {
+            if let Ok(ipc) = Reflect::get(&w, &"ipc".into()) {
+                if let Ok(post) = Reflect::get(&ipc, &"postMessage".into()) {
+                    if let Some(post) = post.dyn_ref::<js_sys::Function>() {
+                        let _ = post.call1(&ipc, &"import-assets".into());
+                        return;
+                    }
+                }
+            }
+        }
+        pick_directory();
+    });
     on(&by_id("btn-resume"), "click", |_: MouseEvent| {
         spawn_local(async {
             let Some(h) = persist::load_handle().await else { return };
@@ -234,6 +301,18 @@ fn wire_import() {
             }
             use_source(handle_source(&h)).await;
         });
+    });
+    on(&by_id("btn-title-journey"), "click", |_: MouseEvent| {
+        if app().borrow().index.is_some() {
+            show_map_list();
+        } else {
+            screen("screen-import");
+            let _ = by_id("import-title").unchecked_into::<web_sys::HtmlElement>().focus();
+        }
+    });
+    on(&by_id("btn-maps-title"), "click", |_: MouseEvent| {
+        show_title();
+        let _ = by_id("btn-title-journey").unchecked_into::<web_sys::HtmlElement>().focus();
     });
     on(&by_id("dir-input"), "change", |_: web_sys::Event| {
         let input = input("dir-input");
@@ -299,6 +378,10 @@ fn pick_directory() {
 }
 
 async fn use_source(src: JsValue) {
+    if app().borrow().menu_scene {
+        set_menu_canvas(false);
+        reset_scene(false);
+    }
     show("import-error", false);
     screen("screen-progress");
     set_text("progress-title", "正在读取目录");
@@ -322,7 +405,7 @@ async fn use_source(src: JsValue) {
     });
     let resp = pool.request_on(0, RequestBody::BuildIndex, None, Some(progress)).await;
     match resp {
-        ResponseBody::Index { index, root, titles } => {
+        ResponseBody::Index { index, root, titles, placeables } => {
             // Tell every worker where the assets root is.
             let _ = Reflect::set(&src, &"root".into(), &root.clone().into());
             if let Err(e) = pool.set_source(&src).await {
@@ -341,15 +424,37 @@ async fn use_source(src: JsValue) {
                 let a = app();
                 let mut a = a.borrow_mut();
                 a.source = Some(src);
+                a.program_cache_legacy = None;
+                a.edit_catalog = crate::edit_assets::AssetCatalog::from_index(&index);
+                a.edit_catalog.bind_placeables(placeables);
+                a.edit_material_scan_started = false;
+                a.edit_assets.reset();
+                crate::edit_thumbnails::reset();
                 a.index = Some(*index);
                 a.level_titles = titles.into_iter().collect();
             }
             // `?level=<Name>` opens a map directly (deep link / testing).
             let wanted = web_sys::UrlSearchParams::new_with_str(&dom::window().location().search().unwrap_or_default()).ok().and_then(|p| p.get("level"));
-            let entry = wanted.and_then(|w| app().borrow().index.as_ref().and_then(|i| i.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&w)).cloned()));
+            let player = dom::url_param("play").as_deref() == Some("1");
+            if player && !app().borrow().index.as_ref().is_some_and(|idx| {
+                crate::placement::Placement::player_snapshot(&idx.fingerprint, "initial/data/levels/candlespace").is_some()
+            }) {
+                show_import_error("无法加载遇境存档", "场景快照与这份 Steam 资源库不匹配，或快照格式无效。", "请使用打包时匹配的 Steam assets。");
+                return;
+            }
+            let entry = wanted.and_then(|w| app().borrow().index.as_ref().and_then(|i| i.levels.iter().find(|l| l.dir.eq_ignore_ascii_case(&w))
+                .or_else(|| i.levels.iter().rev().find(|l| l.name.eq_ignore_ascii_case(&w))).cloned()));
+            let entry = entry.or_else(|| {
+                project_id()?;
+                let a = app();
+                let a = a.borrow();
+                let levels = &a.index.as_ref()?.levels;
+                levels.iter().rev().find(|l| l.name.eq_ignore_ascii_case("CandleSpace"))
+                    .or_else(|| levels.first()).cloned()
+            });
             match entry {
                 Some(e) => open_level(e),
-                None => show_map_list(),
+                None => show_title(),
             }
         }
         ResponseBody::Failed(e) => {
@@ -433,6 +538,11 @@ fn grouped_levels(filter: &str) -> Vec<(String, Vec<LevelEntry>)> {
     groups
 }
 
+fn show_title() {
+    screen("screen-title");
+    set_text("title-scene-status", "");
+}
+
 fn show_map_list() {
     screen("screen-maps");
     {
@@ -445,7 +555,7 @@ fn show_map_list() {
     render_map_list("");
     let search = input("maps-search");
     search.set_value("");
-    let _ = search.focus();
+    let _ = by_id("maps-title").unchecked_into::<web_sys::HtmlElement>().focus();
 }
 
 fn render_map_list(filter: &str) {
@@ -478,72 +588,176 @@ fn render_map_list(filter: &str) {
 
 // ---------------------------------------------------------------- level loading
 
+pub fn apply_edit_travel(travel: crate::edit_travel::Travel) {
+    match travel {
+        crate::edit_travel::Travel::CrossMap { level, checkpoint } => {
+            open_level_inner(level, Some(PortalArrival {
+                from: String::new(), link_name: String::new(), walking: true, authored: Some(checkpoint),
+            }));
+        }
+        crate::edit_travel::Travel::SameMap((position, rotation)) => {
+            let state = app();
+            let mut a = state.borrow_mut();
+            let feet = Vec3::from_array(position);
+            let walker = crate::walk::Walker::spawn(&a.collision, feet + Vec3::Y * 1.5, Some(feet));
+            let eye = walker.eye();
+            let direction = glam::Quat::from_array(rotation) * Vec3::Z;
+            a.cam.start_at(eye, glam::Quat::from_array(rotation));
+            a.cam.cam.look_at(eye + Vec3::new(direction.x, 0.0, direction.z).try_normalize().unwrap_or(Vec3::NEG_Z));
+            a.cam.reset_bodycam();
+            a.walker = Some(walker);
+        }
+    }
+}
+
+pub(crate) fn preview_edit_travel(travel: crate::edit_travel::Travel) {
+    match travel {
+        crate::edit_travel::Travel::CrossMap { level, checkpoint } => open_level_inner(level, Some(PortalArrival {
+            from: String::new(), link_name: String::new(), walking: false, authored: Some(checkpoint),
+        })),
+        crate::edit_travel::Travel::SameMap((position, rotation)) => {
+            let state = app();
+            let mut a = state.borrow_mut();
+            a.walker = None;
+            a.cam.start_at(Vec3::from_array(position) + Vec3::Y * 1.5, glam::Quat::from_array(rotation));
+            a.cam.reset_bodycam();
+        }
+    }
+}
+
 pub fn open_level(entry: LevelEntry) {
+    open_level_inner(entry, None);
+}
+
+struct PortalArrival {
+    from: String,
+    link_name: String,
+    walking: bool,
+    authored: Option<Option<u32>>,
+}
+
+fn open_level_inner(entry: LevelEntry, portal: Option<PortalArrival>) {
     screen("screen-editor");
     set_text("map-switch-name", &level_label(&entry.name));
     set_text("map-switch-region", &region_label(&entry.region));
-    local_set("sky.lastLevel", &entry.dir);
-    let generation = {
+    show("project-back", project_id().is_some());
+    if project_id().is_none() { local_set("sky.lastLevel", &entry.dir); }
+    set_menu_canvas(false);
+    let generation = reset_scene(false);
+    {
         let a = app();
         let mut a = a.borrow_mut();
-        a.generation += 1;
-        if let Some(old) = a.level.take() {
-            let gl = a.gl.clone();
-            a.renderer.free_level(&gl, old);
-        }
-        if let Some(t) = a.official_terrain.take() {
-            let gl = a.gl.clone();
-            t.free(&gl);
-        }
-        if let Some(s) = a.official_sky.take() {
-            let gl = a.gl.clone();
-            s.free(&gl);
-        }
-        if let Some(c) = a.official_clouds.take() {
-            let gl = a.gl.clone();
-            c.free(&gl);
-        }
-        {
-            let m = std::mem::take(&mut a.official_models);
-            m.free(&a.gl);
-        }
-        if let Some(b) = a.bloom.take() {
-            let gl = a.gl.clone();
-            b.free(&gl);
-        }
-        if let Some(v) = a.vegetation.take() {
-            let gl = a.gl.clone();
-            v.free(&gl);
-        }
-        if let Some(f) = a.foam.take() {
-            let gl = a.gl.clone();
-            f.free(&gl);
-        }
-        if let Some(t) = a.official_tonemap.take() {
-            let gl = a.gl.clone();
-            t.free(&gl);
-        }
-        let old_tex: Vec<_> = a.terrain_textures.drain().map(|(_, t)| t).collect();
-        for t in old_tex {
-            a.gl.delete_texture(Some(&t));
-        }
-        a.payload = None;
-        a.env = None;
+        a.portal_targets = a.index.as_ref().and_then(|idx| local_get(&portal_storage_key(idx, &entry)))
+            .and_then(|stored| serde_json::from_str(&stored).ok()).unwrap_or_default();
         a.level_entry = Some(entry.clone());
-        a.rows.clear();
-        a.instance_of_object.clear();
-        a.selected_object = None;
-        a.load = LoadState { started: now_ms(), ..Default::default() };
-        // Default-off cutscene creatures start hidden (the game shows them only in events).
-        a.renderer.hidden_events.insert(sky_formats::level::CUTSCENE_CHARS.to_string());
-        a.generation
-    };
+        let editing = a.placement.editing();
+        a.edit_travel = Default::default();
+        a.placement = if dom::url_param("play").as_deref() == Some("1") {
+            a.index.as_ref().and_then(|idx| crate::placement::Placement::player_snapshot(&idx.fingerprint, &entry.dir)).unwrap_or_default()
+        } else {
+            a.index.as_ref().map(|idx| crate::placement::Placement::load(&idx.fingerprint, &entry.dir, project_id().as_deref())).unwrap_or_default()
+        };
+        {
+            let App { edit_catalog, imported_assets, placement, .. } = &mut *a;
+            imported_assets.reset();
+            if let Some(edits) = placement.scene_edits() { edit_catalog.sync_imported(edits); }
+        }
+        crate::placement::reload_workspace(&mut a, editing);
+    }
     show("viewport-msg", true);
     set_text("viewport-msg-text", &format!("正在加载 {}", entry.name));
     set_status(&format!("正在解析 {} …", entry.name), false);
     render_inspector();
     render_side_maps();
-    spawn_local(async move { load_level(entry, generation).await });
+    clear(&by_id("markers"));
+    show("portal-tools", false);
+    spawn_local(load_level(entry, generation, portal, false));
+}
+
+fn set_menu_canvas(active: bool) {
+    let Some(host) = document().get_element_by_id("menu-background") else { return };
+    let canvas = by_id("canvas");
+    if active {
+        host.append_child(&canvas).expect("mount menu canvas");
+        let _ = canvas.set_attribute("tabindex", "-1");
+    } else if canvas.parent_element().as_ref() == Some(&host) {
+        let viewport = by_id("viewport");
+        let anchor = by_id("flight-speed-hud");
+        viewport.insert_before(&canvas, Some(&anchor)).expect("restore editor canvas");
+        let _ = canvas.set_attribute("tabindex", "0");
+    }
+    show("menu-background", active);
+}
+
+fn reset_scene(menu: bool) -> u32 {
+    let _ = by_id("edit-toggle").set_attribute("disabled", "");
+    let a = app();
+    let mut a = a.borrow_mut();
+    a.generation += 1;
+    a.menu_scene = menu;
+    if let Some(old) = a.level.take() {
+        let gl = a.gl.clone();
+        a.renderer.free_level(&gl, old);
+    }
+    if let Some(t) = a.official_terrain.take() {
+        let gl = a.gl.clone();
+        t.free(&gl);
+    }
+    if let Some(s) = a.official_sky.take() {
+        let gl = a.gl.clone();
+        s.free(&gl);
+    }
+    if let Some(c) = a.official_clouds.take() {
+        let gl = a.gl.clone();
+        c.free(&gl);
+    }
+    {
+        let m = std::mem::take(&mut a.official_models);
+        m.free(&a.gl);
+    }
+    if let Some(b) = a.bloom.take() {
+        let gl = a.gl.clone();
+        b.free(&gl);
+    }
+    a.vegetation_key = None;
+    if let Some(v) = a.vegetation.take() {
+        let gl = a.gl.clone();
+        v.free(&gl);
+    }
+    if let Some(flames) = a.flames.take() {
+        flames.free(&a.gl);
+    }
+    if let Some(motes) = a.motes.take() {
+        motes.free(&a.gl);
+    }
+    a.krill.clear();
+    a.krill_lights.clear();
+    if let Some(portals) = a.portals.take() {
+        portals.free(&a.gl);
+    }
+    if let Some(f) = a.foam.take() {
+        let gl = a.gl.clone();
+        f.free(&gl);
+    }
+    if let Some(t) = a.official_tonemap.take() {
+        let gl = a.gl.clone();
+        t.free(&gl);
+    }
+    let old_tex: Vec<_> = a.terrain_textures.drain().map(|(_, t)| t).collect();
+    for t in old_tex {
+        a.gl.delete_texture(Some(&t));
+    }
+    a.payload = None;
+    a.env = None;
+    if !menu {
+        a.rows.clear();
+        a.instance_of_object.clear();
+        a.selected_object = None;
+        // Default-off cutscene creatures start hidden (the game shows them only in events).
+        a.renderer.hidden_events.insert(sky_formats::level::CUTSCENE_CHARS.to_string());
+    }
+    a.load = LoadState { started: now_ms(), ..Default::default() };
+    a.generation
 }
 
 fn set_status(msg: &str, error: bool) {
@@ -556,108 +770,207 @@ fn set_status_kind(msg: &str, class: &str) {
     s.set_class_name(class);
 }
 
-fn still_current(generation: u32) -> bool {
+pub(crate) fn still_current(generation: u32) -> bool {
     app().borrow().generation == generation
 }
 
-async fn load_level(entry: LevelEntry, generation: u32) {
+pub fn scan_edit_materials(a: &mut App) {
+    if a.edit_material_scan_started { return; }
+    let (Some(index), Some(source)) = (a.index.clone(), a.source.clone()) else { return };
+    a.edit_material_scan_started = true;
+    let pool = a.pool.clone();
+    spawn_local(async move {
+        let response = pool.request(RequestBody::ScanEditMaterials(Box::new(index))).await;
+        let state = app();
+        let mut a = state.borrow_mut();
+        if a.source.as_ref() != Some(&source) { return; }
+        match response {
+            ResponseBody::EditMaterials(bindings) => {
+                log(&format!("asset materials: scanned {} mesh bindings", bindings.len()));
+                if a.edit_catalog.bind_scanned_materials(bindings) {
+                    a.edit_assets.reset();
+                    crate::edit_thumbnails::reset();
+                    if a.placement.editing() { crate::placement::refresh_catalog(&a); }
+                }
+            }
+            _ => a.edit_material_scan_started = false,
+        }
+    });
+}
+
+async fn load_level(entry: LevelEntry, generation: u32, portal: Option<PortalArrival>, menu: bool) {
     let pool = app().borrow().pool.clone();
     let resp = pool.request(RequestBody::LoadLevel(entry.clone())).await;
     if !still_current(generation) {
         return;
     }
-    let payload = match resp {
+    let mut payload = match resp {
         ResponseBody::Level(p) => p,
         ResponseBody::Failed(e) => {
-            show("viewport-msg", false);
-            set_status(&format!("无法加载 {}：{}", entry.name, e), true);
+            if menu {
+                set_text("title-scene-status", "云海暂不可用；仍可进入地图列表。");
+                log(&format!("TitleWater background: {e}"));
+            } else if dom::url_param("play").as_deref() == Some("1") {
+                show_import_error("无法加载地图", &e.message, e.path.as_deref().unwrap_or(""));
+            } else {
+                show("viewport-msg", false);
+                set_status(&format!("无法加载 {}：{}", entry.name, e), true);
+            }
             return;
         }
         _ => return,
     };
+    // Wardrobe / Sky Kid (`?avatar=1`): official Avatar-shaded parts join the level's instances,
+    // so their shaders, textures and meshes load through the normal level path.
+    let avatar = if !menu && dom::url_param("avatar").as_deref() == Some("1") {
+        let data_dir = app().borrow().index.as_ref()
+            .and_then(|i| i.mesh_path("Body_ClassicPants").cloned())
+            .and_then(|path| path.find("Meshes/Bin/").map(|at| path[..at].to_string()));
+        match data_dir {
+            Some(data_dir) => {
+                let (pos, rot) = payload.spawn.unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]));
+                // Kid meshes are authored ~14 units tall; the in-game kid is about 1.2 m.
+                let transform = Mat4::from_scale_rotation_translation(Vec3::splat(crate::avatar::SCALE), glam::Quat::from_array(rot), Vec3::from(pos)).to_cols_array();
+                match pool.request(RequestBody::LoadAvatar { data_dir, items: Vec::new(), transform }).await {
+                    ResponseBody::Avatar(data) => {
+                        payload.instances.extend(data.parts.iter().cloned());
+                        log(&format!("光崽部件：{:?}", data.parts.iter().map(|p| (p.resource.as_str(), p.shader.as_str())).collect::<Vec<_>>()));
+                        Some(data)
+                    }
+                    ResponseBody::Failed(e) => { log(&format!("光崽加载失败：{e}")); None }
+                    _ => None,
+                }
+            }
+            None => { log("光崽：找不到游戏 Data 目录"); None }
+        }
+    } else { None };
+    if !still_current(generation) { return; }
     let (mesh_jobs, tex_jobs) = {
         let a = app();
         let mut a = a.borrow_mut();
         let gl = a.gl.clone();
-        let groups = a.index.as_ref().map(|i| i.shader_group.clone()).unwrap_or_default();
-        let level = a.renderer.build_level(&gl, &payload, &groups);
+        let groups = a.index.as_ref().map(|i| i.shader_groups_for_level(entry.is_legacy())).unwrap_or_default();
+        let mut level = a.renderer.build_level(&gl, &payload, &groups);
+        a.avatar.spawn = payload.spawn;
+        a.avatar.items.clear();
+        a.avatar.play = None;
+        if let Some(data) = &avatar {
+            level.avatar = Some(sky_render::preview::AvatarPose::new(std::rc::Rc::new(data.pack.clone()), data.stance_frame as f32));
+        }
         let (fmin, fmax) = framing_bounds(&payload);
         a.cam.frame_level(fmin, fmax, payload.terrain.vertex_count > 0);
-        // The overview shows the whole level; the first checkpoint is kept in the
-        // payload for the `?spawn=1` deep link (it often sits inside clouds).
-        if dom::url_param("spawn").is_some() {
-            if let Some((p, q)) = payload.spawn {
-                a.cam.start_at(glam::Vec3::from_array(p), glam::Quat::from_array(q));
-            }
-        }
-        dom::log(&format!(
-            "level framing: spawn {:?}, cam {:?} near {:.3} far {:.0}",
-            payload.spawn, a.cam.cam.position, a.cam.cam.near, a.cam.cam.far
-        ));
-        // `?cam=x,y,z` pins the camera (testing: park it at sea level). One-shot:
-        // a later in-session map switch must frame the new level normally.
-        if let Some(c) = dom::url_param("cam").filter(|_| !CAM_APPLIED.with(|f| f.replace(true))) {
-            let v: Vec<f32> = c.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-            if v.len() >= 3 {
-                a.cam.cam.position = glam::Vec3::new(v[0], v[1], v[2]);
-                a.cam.cam.pitch = v.get(4).copied().unwrap_or(-0.1);
-                if let Some(&yaw) = v.get(3) {
-                    a.cam.cam.yaw = yaw;
+        if menu {
+            a.cam.cam.position = Vec3::new(3.1, 3.6, 8.2);
+            a.cam.cam.yaw = 173_f32.to_radians();
+            a.cam.cam.pitch = (-4_f32).to_radians();
+            a.cam.cam.roll = 0.0;
+            a.cam.set_scene_extent(level.bounds_min, level.bounds_max);
+        } else {
+            // The overview shows the whole level; the first checkpoint is kept in the
+            // payload for the `?spawn=1` deep link (it often sits inside clouds).
+            let portal_pose = portal.as_ref().and_then(|p| match p.authored {
+                Some(checkpoint) => crate::edit_travel::arrival(&a.placement, checkpoint),
+                None => travel::arrival(&payload.markers, &p.from, &p.link_name),
+            }).or(payload.spawn);
+            let player = dom::url_param("play").as_deref() == Some("1");
+            if player || portal.is_some() || dom::url_param("spawn").is_some() {
+                if let Some((p, q)) = portal_pose {
+                    a.cam.start_at(glam::Vec3::from_array(p), glam::Quat::from_array(q));
                 }
-                a.cam.cam.roll = v.get(5).copied().unwrap_or(0.0);
             }
-        }
-        a.cam.set_scene_extent(level.bounds_min, level.bounds_max);
-        // Walk-mode collision: baked terrain (cloud-sea chunks excluded).
-        a.collision.clear();
-        a.walker = None;
-        let _ = by_id("btn-walk").set_attribute("aria-pressed", "false");
-        {
-            let t = &payload.terrain;
-            let mut idx: Vec<u32> = Vec::new();
-            for c in t.chunks.iter().filter(|c| !c.extra) {
-                let s = c.index_start as usize;
-                let e = (s + c.index_count as usize).min(t.indices.len());
-                idx.extend_from_slice(&t.indices[s..e]);
+            dom::log(&format!(
+                "level framing: spawn {:?}, cam {:?} near {:.3} far {:.0}",
+                payload.spawn, a.cam.cam.position, a.cam.cam.near, a.cam.cam.far
+            ));
+            // `?cam=x,y,z` pins the camera (testing: park it at sea level). One-shot:
+            // a later in-session map switch must frame the new level normally.
+            if let Some(c) = dom::url_param("cam").filter(|_| portal.is_none() && !CAM_APPLIED.with(|f| f.replace(true))) {
+                let v: Vec<f32> = c.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if v.len() >= 3 {
+                    a.cam.cam.position = glam::Vec3::new(v[0], v[1], v[2]);
+                    a.cam.cam.pitch = v.get(4).copied().unwrap_or(-0.1);
+                    if let Some(&yaw) = v.get(3) {
+                        a.cam.cam.yaw = yaw;
+                    }
+                    a.cam.cam.roll = v.get(5).copied().unwrap_or(0.0);
+                }
             }
-            a.collision.add_terrain(&t.vertices, &idx);
+            a.cam.set_scene_extent(level.bounds_min, level.bounds_max);
+            // Walk-mode collision: baked terrain (cloud-sea chunks excluded).
+            a.collision.clear();
+            a.walker = None;
+            a.cam.reset_bodycam();
+            let _ = by_id("btn-walk").set_attribute("aria-pressed", "false");
+            {
+                let source = &payload.terrain;
+                let edited = a.placement.source_terrain(source);
+                let t = edited.as_deref().unwrap_or(source);
+                let mut idx: Vec<u32> = Vec::new();
+                for c in t.chunks.iter().filter(|c| !c.extra) {
+                    let s = c.index_start as usize;
+                    let e = (s + c.index_count as usize).min(t.indices.len());
+                    idx.extend_from_slice(&t.indices[s..e]);
+                }
+                if edited.is_some() { level.set_source_terrain(&gl, t); }
+                a.collision.set_terrain(&t.vertices, &idx);
+            }
+            {
+                let App { collision, placement, .. } = &mut *a;
+                placement.rebuild_collision(collision, Some(&payload.terrain));
+            }
+            if player || portal.is_some_and(|p| p.walking) {
+                let spawn = portal_pose.map(|s| Vec3::from(s.0));
+                if let Some((p, q)) = portal_pose {
+                    let eye = Vec3::from(p) + Vec3::Y * 1.5;
+                    a.cam.cam.position = eye;
+                    let fwd = glam::Quat::from_array(q) * Vec3::Z;
+                    a.cam.cam.look_at(eye + Vec3::new(fwd.x, 0.0, fwd.z).try_normalize().unwrap_or(Vec3::NEG_Z));
+                }
+                let eye = spawn.map_or(a.cam.cam.position, |p| p + Vec3::Y * 1.5);
+                let walker = crate::walk::Walker::spawn(&a.collision, eye, spawn);
+                a.cam.cam.position = walker.eye();
+                a.walker = Some(walker);
+                let _ = by_id("btn-walk").set_attribute("aria-pressed", "true");
+            }
+            a.instance_of_object = payload.instances.iter().enumerate().map(|(i, inst)| (inst.object, i as u32)).collect();
+            a.rows = payload.objects.clone();
+            let mut counts = [0usize; 7];
+            counts[Layer::Terrain as usize] = payload.terrain.chunks.iter().filter(|c| !c.extra).count();
+            counts[Layer::Clouds as usize] = payload.terrain.chunks.iter().filter(|c| c.extra).count();
+            for b in &level.batches {
+                counts[b.layer as usize] += b.instances.len();
+            }
+            a.layer_counts = counts;
         }
-        a.instance_of_object = payload.instances.iter().enumerate().map(|(i, inst)| (inst.object, i as u32)).collect();
-        a.rows = payload.objects.clone();
-        let mut counts = [0usize; 7];
-        counts[Layer::Terrain as usize] = payload.terrain.chunks.iter().filter(|c| !c.extra).count();
-        counts[Layer::Clouds as usize] = payload.terrain.chunks.iter().filter(|c| c.extra).count();
-        for b in &level.batches {
-            counts[b.layer as usize] += b.instances.len();
-        }
-        a.layer_counts = counts;
         let idx = a.index.as_ref().unwrap();
         let mut failures = payload.warnings.clone();
         let mut mesh_jobs = Vec::new();
         for key in level.pending_meshes() {
-            match idx.mesh_path(&key) {
+            match idx.mesh_path_in_context(&key, &entry.dir) {
                 Some(path) => mesh_jobs.push((key, path.clone())),
                 None => failures.push(format!("缺少模型 {key}.mesh")),
             }
         }
         let mut tex_jobs = Vec::new();
         for name in level.wanted_textures() {
-            if let Some(path) = idx.texture_path(&name) {
+            if let Some(path) = idx.texture_path_in_context(&name, &entry.dir) {
                 tex_jobs.push((name, path.clone()));
             }
         }
         a.env = Some(Environment::from_payload(&payload));
         // Time of day (only levels with authored time profiles, i.e. Home).
         let has_time = payload.time_profiles.len() == 3;
-        let _ = by_id("time-row").class_list().toggle_with_force("hidden", !has_time);
+        if !menu {
+            let _ = by_id("time-row").class_list().toggle_with_force("hidden", !has_time);
+        }
         if has_time {
             let hour = a.time_hour.unwrap_or_else(local_hour);
             if let Some(env) = a.env.as_mut() {
                 env.set_time(&payload.time_profiles, Some(hour));
             }
-            show_time(hour, a.time_hour.is_none());
+            if !menu { show_time(hour, a.time_hour.is_none()); }
         }
-        build_markers(&payload.markers, &a.level_titles, a.index.as_ref().map(|i| i.levels.as_slice()).unwrap_or(&[]));
+        if !menu { build_markers(&payload.markers, &a); }
         if let Some(env) = &a.env {
             let amb = env.ambience(a.cam.cam.position);
             log(&format!(
@@ -673,10 +986,28 @@ async fn load_level(entry: LevelEntry, generation: u32) {
                 amb.average_sky, amb.sky_occlusion, amb.average_skybox, amb.sample, env.average_sky()
             ));
         }
+        let materials_changed = !menu && {
+            let App { index, edit_catalog, .. } = &mut *a;
+            index.as_ref().is_some_and(|index| edit_catalog.bind_level(index, &payload, entry.is_legacy()))
+        };
+        if materials_changed {
+            a.edit_assets.reset();
+            crate::edit_thumbnails::reset();
+            if a.placement.editing() { crate::placement::refresh_catalog(&a); }
+        }
         a.payload = Some(Rc::new((*payload).clone()));
         a.load.meshes_total = mesh_jobs.len();
         a.load.tex_total = tex_jobs.len();
         a.load.failures = failures;
+        if !menu {
+            let edits: Vec<_> = a.placement.original_edits().iter().filter_map(|edit| {
+                let sky_core::scene_edits::OriginalTarget::Instance(index) = edit.target else { return None };
+                let source = payload.instances.get(index as usize)?;
+                let transform = sky_render::source_edits::source_instance_transform(&source.transform, edit);
+                Some((index, transform.to_cols_array(), edit.deleted))
+            }).collect();
+            level.set_source_instance_edits(&gl, &edits);
+        }
         a.level = Some(level);
         log(&format!(
             "level {}: {} objects, {} instances ({} with BIN motion), {} terrain verts, parsed in {:.0} ms",
@@ -689,10 +1020,23 @@ async fn load_level(entry: LevelEntry, generation: u32) {
         ));
         (mesh_jobs, tex_jobs)
     };
-    show("viewport-msg", false);
-    spawn_local(load_official_terrain(generation));
-    render_layers();
-    update_load_status();
+    if menu {
+        set_menu_canvas(true);
+        set_text("title-scene-status", "正在抵达云海…");
+    } else {
+        if project_id().is_some() {
+            if let Ok(f) = Reflect::get(&window(), &"skyProjectLevel".into()) {
+                if let Some(f) = f.dyn_ref::<js_sys::Function>() {
+                    let _ = f.call1(&JsValue::NULL, &entry.dir.as_str().into());
+                }
+            }
+        }
+        show("viewport-msg", false);
+        render_portal_settings();
+        render_layers();
+        update_load_status();
+    }
+    spawn_local(load_official_terrain(generation, entry, menu));
 
     // Stream meshes then textures; each arrival is uploaded immediately.
     let conc = (pool.len() * 6).max(8);
@@ -727,12 +1071,12 @@ async fn load_level(entry: LevelEntry, generation: u32) {
                 ResponseBody::Mesh(m) => {
                     renderer.add_mesh(&gl, level, &m);
                     load.meshes_done += 1;
-                    // Static opaque instances of this mesh collide in walk mode.
-                    for b in level.batches.iter().filter(|b| b.mesh == m.key && b.layer == sky_render::preview::Layer::Opaque) {
-                        for &i in &b.instances {
-                            let inst = &level.instances[i as usize];
-                            if inst.motion.is_empty() && m.skin.is_empty() {
-                                collision.add_mesh(&m.positions, &m.indices, &glam::Mat4::from_cols_array(&inst.transform));
+                    for batch in level.batches.iter().filter(|b| !menu && b.mesh == m.key && b.layer == Layer::Opaque
+                        && !b.instances.iter().any(|&i| level.instances[i as usize].object >= sky_render::preview::AVATAR_OBJECT_FLOOR)) {
+                        for &index in &batch.instances {
+                            collision.add_source_mesh(index, level.source_collision_triangles(index, true));
+                            if level.source_instance_overridden(index) {
+                                collision.add_source_override(index, level.source_collision_triangles(index, false));
                             }
                         }
                     }
@@ -755,12 +1099,23 @@ async fn load_level(entry: LevelEntry, generation: u32) {
                 _ => {}
             }
         }
-        update_load_status();
+        if !menu { update_load_status(); }
+    }
+    if menu {
+        if still_current(generation) {
+            set_text("title-scene-status", "");
+        }
+        return;
     }
     {
         let a = app();
         let mut a = a.borrow_mut();
         a.load.finished = Some(now_ms());
+        // Saved components need their library materials even outside editing mode.
+        if !a.placement.assets().is_empty() {
+            scan_edit_materials(&mut a);
+        }
+        let _ = by_id("edit-toggle").remove_attribute("disabled");
     }
     update_load_status();
     render_side_maps();
@@ -769,10 +1124,21 @@ async fn load_level(entry: LevelEntry, generation: u32) {
 /// Translate + compile the official terrain and sky shaders, load the
 /// engine-bound terrain textures, then switch the terrain and the sky to the
 /// official path.
-async fn load_official_terrain(generation: u32) {
+async fn load_official_terrain(generation: u32, entry: LevelEntry, menu: bool) {
+    let legacy = entry.is_legacy();
     let (pool, jobs, tex_jobs) = {
         let a = app();
-        let a = a.borrow();
+        let mut a = a.borrow_mut();
+        if a.generation != generation { return; }
+        if a.program_cache_legacy != Some(legacy) {
+            let gl = a.gl.clone();
+            for (_, program) in a.programs.drain() {
+                gl.delete_program(Some(&program.program));
+            }
+            a.frame_ubo.clear(&gl);
+            a.program_errors.clear();
+            a.program_cache_legacy = Some(legacy);
+        }
         let (Some(p), Some(idx)) = (&a.payload, &a.index) else { return };
         let variant = a.sem["shaderVariant"].as_str().unwrap_or("13f").to_string();
         let mut wanted = if p.terrain.materials.is_empty() {
@@ -783,10 +1149,25 @@ async fn load_official_terrain(generation: u32) {
         wanted.extend(sky_render::sky::OfficialSky::required_shaders());
         wanted.extend(sky_render::tonemap::OfficialTonemap::required_shaders());
         wanted.extend(sky_render::clouds::required_shaders());
+        if p.desaturation.is_some() {
+            wanted.push(sky_render::clouds::FOG_SAT.to_owned());
+        }
         if !p.foam_lines.is_empty() {
             wanted.push(sky_render::foam::SHADER.to_string());
         }
-        wanted.extend(sky_render::vegetation::required_shaders(&p.vegetation));
+        if p.rain.is_some() {
+            wanted.push(sky_render::rain::SHADER.to_owned());
+        }
+        if !p.portals.is_empty() {
+            wanted.push(sky_render::portal::SHADER.to_owned());
+        }
+        if !p.flames.is_empty() {
+            wanted.push(sky_render::flame::SHADER.to_owned());
+        }
+        if !p.motes.spawners.is_empty() {
+            wanted.push(sky_render::motes::SHADER.to_owned());
+        }
+        wanted.extend([sky_render::vegetation::GRASS, sky_render::vegetation::FLOWER].map(str::to_owned));
         wanted.extend(sky_render::bloom::SHADERS.map(str::to_owned));
         // Model shaders: drawn officially when their inputs fit (models.rs).
         wanted.extend(p.instances.iter().filter(|i| i.render && !i.shader.is_empty()).map(|i| i.shader.clone()));
@@ -797,13 +1178,17 @@ async fn load_official_terrain(generation: u32) {
             if a.programs.contains_key(&name) {
                 continue;
             }
-            let Some(v) = idx.shader(&name).and_then(|s| s.variants.iter().find(|v| v.key == variant)) else { continue };
+            let Some(v) = idx.shader_for_level(&name, &variant, legacy) else { continue };
             if let (Some(vs), Some(fs)) = (&v.vs, &v.fs) {
                 jobs.push(RequestBody::TranslateProgram { name: name.clone(), vs: vs.clone(), fs: fs.clone(), reflection: v.reflection.clone() });
             }
         }
         let mut images = official::terrain_texture_images(&a.sem, p);
         images.push("UpNormal".to_owned());
+        if !p.portals.is_empty() {
+            images.extend(sky_render::portal::IMAGES.map(str::to_owned));
+            images.extend(p.portals.iter().filter(|portal| !portal.image.is_empty()).map(|portal| portal.image.clone()));
+        }
         // Snow / ice: engine images their shaders sample implicitly.
         if let Some(level) = a.level.as_ref() {
             for b in &level.batches {
@@ -815,9 +1200,7 @@ async fn load_official_terrain(generation: u32) {
         if !p.foam_lines.is_empty() {
             images.push(sky_render::foam::IMAGE.to_owned());
         }
-        if !sky_render::vegetation::required_shaders(&p.vegetation).is_empty() {
-            images.push(sky_render::vegetation::WIND_TEXTURE.to_owned());
-        }
+        images.push(sky_render::vegetation::WIND_TEXTURE.to_owned());
         images.extend(p.instances.iter().filter(|i| i.render).flat_map(|i| &i.params).filter_map(|param| match &param.value {
             sky_formats::level::ParamValue::Texture(name) if !name.is_empty() => Some(name.clone()),
             _ => None,
@@ -826,7 +1209,7 @@ async fn load_official_terrain(generation: u32) {
         images.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         let tex_jobs: Vec<RequestBody> = images
             .into_iter()
-            .filter_map(|image| idx.texture_path(&image).map(|path| RequestBody::LoadTexture { name: format!("@{}", image.to_ascii_lowercase()), path: path.clone() }))
+            .filter_map(|image| idx.texture_path_in_context(&image, &entry.dir).map(|path| RequestBody::LoadTexture { name: format!("@{}", image.to_ascii_lowercase()), path: path.clone() }))
             .collect();
         (a.pool.clone(), jobs, tex_jobs)
     };
@@ -850,6 +1233,8 @@ async fn load_official_terrain(generation: u32) {
             _ => {}
         }
     }
+    for name in a.programs.keys().filter(|n| n.starts_with("Avatar")) { log(&format!("官方程序已就绪：{name}")); }
+    for e in a.program_errors.iter().filter(|e| e.contains("Avatar")) { log(&format!("官方程序失败：{e}")); }
     let caps = a.renderer.caps.clone();
     for t in textures {
         if let ResponseBody::Texture(t) = t {
@@ -858,13 +1243,36 @@ async fn load_official_terrain(generation: u32) {
             }
         }
     }
-    if let Some(p) = a.payload.clone() {
+    let payload = a.payload.clone();
+    let edited_terrain = payload.as_ref().filter(|_| !menu).and_then(|p| a.placement.source_terrain(&p.terrain));
+    if let Some(p) = payload {
         a.foam = sky_render::foam::FoamLines::build(&gl, &p.foam_lines);
-        a.bloom = sky_render::bloom::Bloom::build(&gl, &a.programs);
-        match sky_render::vegetation::Vegetation::build(&gl, &p.vegetation, &a.programs) {
-            Ok(v) => a.vegetation = v,
-            Err(e) => log(&format!("vegetation: {e}")),
+        if !p.portals.is_empty() {
+            if let Some(program) = a.programs.get(sky_render::portal::SHADER) {
+                match sky_render::portal::Portals::new(&gl, program, &p.portals) {
+                    Ok(portals) => a.portals = Some(portals),
+                    Err(error) => log(&format!("portals: {error}")),
+                }
+            }
         }
+        if !p.flames.is_empty() && a.programs.contains_key(sky_render::flame::SHADER) {
+            match sky_render::flame::FlameRenderer::new(&gl) {
+                Ok(flames) => a.flames = Some(flames),
+                Err(error) => log(&format!("flames: {error}")),
+            }
+        }
+        a.bloom = sky_render::bloom::Bloom::build(&gl, &a.programs);
+        a.krill = p.dark_creatures.iter().filter_map(|d| {
+            let find = |res: &str| p.instances.iter().position(|i| i.object == d.object && i.resource == res);
+            Some((sky_render::dark_creature::DarkCreature::new(d)?, find("CharDarkCreatureAnim"), find("SpUnitBall")))
+        }).collect();
+        if !a.krill.is_empty() { log(&format!("dark creatures: {}", a.krill.len())); }
+        if a.programs.contains_key(sky_render::motes::SHADER) {
+            a.motes = sky_render::motes::Motes::new(&gl, &p.motes);
+            if let Some(m) = &a.motes { log(&format!("butterflies: {} spawners", p.motes.spawners.len())); let _ = m; }
+        }
+        // FlowerBarn is (re)built by vegetation::sync on the next frame.
+        a.vegetation_key = None;
         if let Some(l) = p.foam_lines.first() {
             log(&format!("foam: {} lines, first rail {} pts from {:?}, width {}", p.foam_lines.len(), l.points.len(), l.points.first(), l.width));
         }
@@ -874,9 +1282,13 @@ async fn load_official_terrain(generation: u32) {
         payload.as_ref().map(|p| OfficialTerrain::build(&gl, p, sem, programs))
     };
     match built {
-        Some(Ok(t)) => {
+        Some(Ok(mut t)) => {
+            if let Some(effective) = edited_terrain {
+                t.set_source_terrain(&gl, &effective);
+            }
             log(&format!("official terrain: {} material draws, programs {:?}", t.material_count(), a.programs.keys().collect::<Vec<_>>()));
             a.official_terrain = Some(t);
+            if !menu { crate::placement::rebuild_clay(&mut a); }
         }
         Some(Err(e)) => a.program_errors.push(e),
         None => {}
@@ -889,11 +1301,11 @@ async fn load_official_terrain(generation: u32) {
                 let inst = sky_render::sky::sky_instances(&p.instances);
                 let meshes: Vec<(sky_formats::level::MeshInstance, String, String)> = inst
                     .into_iter()
-                    .filter_map(|i| idx.mesh_path(&i.resource).map(|path| (i.clone(), i.resource.to_ascii_lowercase(), path.clone())))
+                    .filter_map(|i| idx.mesh_path_in_context(&i.resource, &entry.dir).map(|path| (i.clone(), i.resource.to_ascii_lowercase(), path.clone())))
                     .collect();
                 let texs: Vec<(String, String)> = sky_render::sky::sky_textures(&p.instances)
                     .into_iter()
-                    .filter_map(|n| idx.texture_path(&n).map(|path| (n, path.clone())))
+                    .filter_map(|n| idx.texture_path_in_context(&n, &entry.dir).map(|path| (n, path.clone())))
                     .collect();
                 let vol = idx.volumes.get("cloudfluffy").cloned();
                 Some((meshes, texs, vol))
@@ -948,7 +1360,7 @@ async fn load_official_terrain(generation: u32) {
     let cloud_plan = {
         let a = app();
         let a = a.borrow();
-        let baked = a.level_entry.as_ref().and_then(|l| l.baked.clone());
+        let baked = entry.baked.clone();
         let vol = a.index.as_ref().and_then(|i| i.volumes.get("cloudfluffy").cloned());
         baked.zip(vol)
     };
@@ -966,17 +1378,17 @@ async fn load_official_terrain(generation: u32) {
             .map(|c| [0, 1, 2].map(|i| c.get(i).and_then(|v| v.as_f64()).unwrap_or(0.45) as f32))
             .unwrap_or([0.45626; 3]);
         match (grid, noise) {
-            (ResponseBody::Clouds(Some(t)), ResponseBody::Volume { size, voxels }) => match sky_render::clouds::OfficialClouds::build(&gl, &t, mat, size, &voxels) {
+            (ResponseBody::Clouds(Some(t)), ResponseBody::Volume { size, voxels }) => match sky_render::clouds::OfficialClouds::build(&gl, Some((&t, mat, size, &voxels))) {
                 Ok(c) => {
                     log(&format!("official clouds: grid {:?}, dist {:?}, amb {:?}", t.dims, t.dist_size, t.amb_size));
                     a.official_clouds = Some(c);
                     // The volumetric clouds replace the flat preview of the baked
                     // cloud-sea surface; it stays available in the layers panel.
-                    a.renderer.layer_visible[Layer::Clouds as usize] = false;
+                    if !menu { a.renderer.layer_visible[Layer::Clouds as usize] = false; }
                     // The game has no skybox: the sky colour comes from the
                     // atmosphere in the fog composite. The level's SkyboxCloud
                     // meshes stay available in the layers panel.
-                    a.renderer.layer_visible[Layer::Sky as usize] = false;
+                    if !menu { a.renderer.layer_visible[Layer::Sky as usize] = false; }
                 }
                 Err(e) => a.program_errors.push(format!("clouds: {e}")),
             },
@@ -985,9 +1397,44 @@ async fn load_official_terrain(generation: u32) {
             _ => {}
         }
     }
+    let fallback = if menu { None } else {
+        let state = app();
+        let a = state.borrow();
+        a.index.as_ref().and_then(|index| {
+            if a.official_clouds.as_ref().is_some_and(|c| c.has_cloud_brush()) { return None; }
+            let baked = index.level("Storm", false).and_then(|l| l.baked.clone())
+                .or_else(|| index.files.iter().find(|f| f.path.replace('\\', "/").to_ascii_lowercase().ends_with("/storm/bstbaked.meshes")).map(|f| f.path.clone()))?;
+            Some((baked, index.volumes.get("cloudfluffy")?.clone()))
+        })
+    };
+    let fallback = if let Some((baked, vol)) = fallback {
+        let pool = app().borrow().pool.clone();
+        let (grid, noise) = futures::join!(pool.request(RequestBody::BuildClouds { path: baked }), pool.request(RequestBody::BuildCloudNoise { path: vol }));
+        if !still_current(generation) { return; }
+        match (grid, noise) {
+            (ResponseBody::Clouds(Some(t)), ResponseBody::Volume { size, voxels }) => Some((t, size, voxels)),
+            _ => None,
+        }
+    } else { None };
     let a2 = app();
     let mut a = a2.borrow_mut();
     let gl = a.gl.clone();
+    // Atmosphere and blended effects are independent of the baked cloud grid.
+    if a.official_clouds.is_none() && a.programs.contains_key(sky_render::clouds::COMPOSITE_HDR) {
+        match sky_render::clouds::OfficialClouds::build(&gl, None) {
+            Ok(c) => {
+                log("official atmosphere: no volumetric cloud grid");
+                a.official_clouds = Some(c);
+                if !menu { a.renderer.layer_visible[Layer::Sky as usize] = false; }
+            }
+            Err(e) => a.program_errors.push(format!("atmosphere: {e}")),
+        }
+    }
+    if let (Some((t, size, voxels)), Some(clouds)) = (fallback, a.official_clouds.as_mut()) {
+        if let Err(error) = clouds.set_authored_cloud_grid(&gl, (&t, [0.45626; 3], size, &voxels)) {
+            log(&format!("cloud brush: {error}"));
+        }
+    }
     // The official tonemap (`Tonemap_rec709_sRGB`) finishes the frame: it
     // reads the HDR scene and writes the sRGB LDR texture the canvas shows.
     let tm = {
@@ -1009,8 +1456,10 @@ async fn load_official_terrain(generation: u32) {
         log(&format!("official shader errors: {:?}", a.program_errors));
     }
     drop(a);
-    render_layers();
-    update_load_status();
+    if !menu {
+        render_layers();
+        update_load_status();
+    }
 }
 
 /// Where to put the camera on load: the terrain if there is one, otherwise the
@@ -1094,7 +1543,7 @@ fn wire_editor() {
             let a = app();
             let a = a.borrow();
             if let Some(p) = a.payload.as_ref() {
-                build_markers(&p.markers, &a.level_titles, a.index.as_ref().map(|i| i.levels.as_slice()).unwrap_or(&[]));
+                build_markers(&p.markers, &a);
             }
         });
     }
@@ -1114,6 +1563,14 @@ fn wire_editor() {
         });
     }
     on(&by_id("btn-walk"), "click", |_: MouseEvent| toggle_walk());
+    let lens: web_sys::HtmlSelectElement = by_id("bodycam-preset").unchecked_into();
+    lens.set_value(&app().borrow().bodycam_preset.to_string());
+    on(&lens, "change", |_: web_sys::Event| {
+        let lens: web_sys::HtmlSelectElement = by_id("bodycam-preset").unchecked_into();
+        let preset = lens.value().parse().ok().filter(|v| (0..=3).contains(v)).unwrap_or(0);
+        app().borrow_mut().bodycam_preset = preset;
+        local_set("sky.bodycamPreset", &preset.to_string());
+    });
     update_qe_hint(app().borrow().cam.qe_rotate);
     // Render scale (top bar).
     {
@@ -1175,6 +1632,11 @@ fn wire_editor() {
         });
     }
     on(&by_id("btn-change-dir"), "click", |_: MouseEvent| screen("screen-import"));
+    on(&by_id("portal-source"), "change", |_: web_sys::Event| render_portal_destination());
+    on(&by_id("portal-destination"), "change", |_: web_sys::Event| save_portal_destination());
+    on(&by_id("portal-travel"), "click", |_: MouseEvent| {
+        if let Some(i) = selected_portal() { travel_portal(i); }
+    });
     on(&by_id("side-maps-search"), "input", |_: web_sys::Event| render_side_maps());
     on(&by_id("side-maps-search"), "keydown", |e: KeyboardEvent| {
         if e.key() == "Enter" {
@@ -1193,6 +1655,46 @@ fn wire_editor() {
             }
         }
     });
+    let switches: [(&str, fn(&mut App) -> &mut bool); 3] = [
+        ("auto-travel", |a| &mut a.auto_travel),
+        ("candles", |a| &mut a.renderer.show_candles),
+        ("wings", |a| &mut a.renderer.show_wings),
+    ];
+    for (name, field) in switches {
+        let checkbox = input(&format!("scene-{name}"));
+        let key = format!("sky.scene.{name}");
+        let checked = local_get(&key).as_deref() != Some("0");
+        checkbox.set_checked(checked);
+        *field(&mut app().borrow_mut()) = checked;
+        let control = checkbox.clone();
+        on(&checkbox, "change", move |_: web_sys::Event| {
+            let checked = control.checked();
+            *field(&mut app().borrow_mut()) = checked;
+            local_set(&key, if checked { "1" } else { "0" });
+        });
+    }
+    use sky_render::preview::Lighting;
+    let switches: [(&str, fn(&mut Lighting) -> &mut bool); 6] = [
+        ("clouds", |v| &mut v.clouds),
+        ("fog", |v| &mut v.fog),
+        ("shadows", |v| &mut v.shadows),
+        ("ao", |v| &mut v.ao),
+        ("baked", |v| &mut v.baked),
+        ("materials", |v| &mut v.materials),
+    ];
+    for (name, field) in switches {
+        let checkbox = dom::input(&format!("lighting-{name}"));
+        let key = format!("sky.lighting.{name}");
+        let checked = local_get(&key).as_deref() != Some("0");
+        checkbox.set_checked(checked);
+        *field(&mut app().borrow_mut().renderer.lighting) = checked;
+        let control = checkbox.clone();
+        on(&checkbox, "change", move |_: web_sys::Event| {
+            let checked = control.checked();
+            *field(&mut app().borrow_mut().renderer.lighting) = checked;
+            local_set(&key, if checked { "1" } else { "0" });
+        });
+    }
     for b in dom::document().query_selector_all("[data-tview]").unwrap().values() {
         let b: HtmlElement = b.unwrap().unchecked_into();
         let b2 = b.clone();
@@ -1346,6 +1848,17 @@ pub fn render_layers() {
                 }
             }
         }
+        if let Some(l) = &a.payload {
+            let hidden_portals = l.portals.iter().filter(|portal| !portal.enabled).count();
+            if hidden_portals > 0 {
+                let conditional = sky_formats::level::CONDITIONAL_EVENT;
+                if let Some((_, n)) = ec.iter_mut().find(|(name, _)| name == conditional) {
+                    *n += hidden_portals;
+                } else {
+                    ec.push((conditional.to_string(), hidden_portals));
+                }
+            }
+        }
         ec.retain(|e| e.1 > 0);
         (a.ui_open_groups, a.ui_open_events, a.renderer.hidden_groups.clone(), a.renderer.show_events, a.renderer.hidden_events.clone(), gc, ec, ev_total)
     };
@@ -1406,8 +1919,8 @@ pub fn render_layers() {
     let event_counts: Vec<(String, usize)> = {
         if let Some((_, n)) = event_counts.iter().find(|e| e.0 == cond) {
             let on_ = !hidden_events.contains(cond);
-            let row = layer_row("进度物件 / 光效（门、光束，默认关闭）", *n, on_, false);
-            let _ = row.set_attribute("title", "关卡里 enabled=false、且不属于任何活动的物件；游戏按任务、剧情或进度打开，其中也有常驻物件（如遇境的门）");
+            let row = layer_row("进度物件 / 光效（门、光束）", *n, on_, false);
+            let _ = row.set_attribute("title", "预览初始禁用的传送门面和非活动进度物件。遇境常驻门框始终归原模型图层。");
             on(&row, "click", move |_: MouseEvent| {
                 {
                     let a = app();
@@ -1675,13 +2188,128 @@ pub fn render_inspector() {
 
 use crate::dom;
 
+fn project_id() -> Option<String> {
+    Reflect::get(&window(), &"skyProjectId".into()).ok()?.as_string()
+}
+
+fn portal_storage_key(index: &AssetIndex, entry: &LevelEntry) -> String {
+    let key = format!("sky.portalDestinations.{}:{}", index.fingerprint, entry.dir.to_ascii_lowercase());
+    project_id().map_or_else(|| key.clone(), |id| format!("sky.project.{id}.{key}"))
+}
+
+fn portal_destination<'a>(a: &'a App, marker: &MapMarker) -> Option<&'a LevelEntry> {
+    let current = a.level_entry.as_ref()?;
+    let index = a.index.as_ref()?;
+    let link = marker.link.as_ref()?;
+    let override_dir = a.portal_targets.get(&link.id).map(String::as_str).unwrap_or("");
+    travel::destination(index, current, &marker.label, override_dir)
+}
+
+pub fn crossed_portal(a: &App, before: Vec3, after: Vec3) -> Option<usize> {
+    if before == after { return None; }
+    a.payload.as_ref()?.markers.iter().enumerate().filter_map(|(i, marker)| {
+        let t = travel::crossing(marker, before, after, marker.link.as_ref().is_some_and(|link| a.portal_targets.contains_key(&link.id)), a.walker.is_some())?;
+        portal_destination(a, marker)?;
+        Some((i, t))
+    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+}
+
+pub fn travel_portal(i: usize) {
+    let (entry, arrival) = {
+        let a = app();
+        let a = a.borrow();
+        let Some(marker) = a.payload.as_ref().and_then(|p| p.markers.get(i)) else { return };
+        let Some(entry) = portal_destination(&a, marker) else { return };
+        let Some(current) = &a.level_entry else { return };
+        let link_name = marker.link.as_ref().map(|link| link.name.clone()).unwrap_or_default();
+        (entry.clone(), PortalArrival { from: current.name.clone(), link_name, walking: a.walker.is_some(), authored: None })
+    };
+    open_level_inner(entry, Some(arrival));
+}
+
+fn portal_select(id: &str) -> web_sys::HtmlSelectElement {
+    by_id(id).unchecked_into()
+}
+
+fn selected_portal() -> Option<usize> {
+    portal_select("portal-source").value().parse().ok()
+}
+
+fn select_option(select: &web_sys::HtmlSelectElement, value: &str, label: &str) {
+    let option = el_text("option", "", label);
+    let _ = option.set_attribute("value", value);
+    let _ = select.append_child(&option);
+}
+
+fn render_portal_settings() {
+    let source = portal_select("portal-source");
+    clear(&source);
+    let a = app();
+    let a = a.borrow();
+    if let Some(p) = a.payload.as_ref() {
+        let mut links: Vec<_> = p.markers.iter().enumerate().filter_map(|(i, m)| Some((i, m, m.link.as_ref()?))).collect();
+        links.sort_by_key(|(_, _, link)| !link.enabled);
+        for (i, marker, link) in links {
+            let name = if link.name.is_empty() { &link.id } else { &link.name };
+            let target = if marker.label.is_empty() { "—" } else { &marker.label };
+            select_option(&source, &i.to_string(), &format!("{target} · {name}"));
+        }
+    }
+    drop(a);
+    show("portal-tools", selected_portal().is_some());
+    render_portal_destination();
+}
+
+fn render_portal_destination() {
+    let destination = portal_select("portal-destination");
+    clear(&destination);
+    let a = app();
+    let a = a.borrow();
+    let selected = selected_portal().and_then(|i| a.payload.as_ref()?.markers.get(i));
+    let button = by_id("portal-travel");
+    if selected.and_then(|m| portal_destination(&a, m)).is_some() {
+        let _ = button.remove_attribute("disabled");
+    } else {
+        let _ = button.set_attribute("disabled", "");
+    }
+    let (Some(marker), Some(idx), Some(current)) = (selected, &a.index, &a.level_entry) else { return };
+    let Some(link) = &marker.link else { return };
+    let en = js_sys::Reflect::get(&window(), &"skyLang".into()).ok().and_then(|v| v.as_string()).as_deref() == Some("en");
+    let authored = if marker.label.is_empty() { "—" } else { &marker.label };
+    select_option(&destination, "", &format!("{} ({authored})", if en { "Authored" } else { "原始目的地" }));
+    for entry in idx.levels.iter().filter(|e| e.objects.is_some() && e.dir != current.dir) {
+        select_option(&destination, &entry.dir, &format!("{} · {}", entry.name, entry.region));
+        if let Some(option) = destination.last_element_child() { let _ = option.set_attribute("title", &entry.dir); }
+    }
+    destination.set_value(a.portal_targets.get(&link.id).map(String::as_str).unwrap_or(""));
+}
+
+fn save_portal_destination() {
+    let value = portal_select("portal-destination").value();
+    let a = app();
+    let mut a = a.borrow_mut();
+    let Some(id) = selected_portal().and_then(|i| a.payload.as_ref()?.markers.get(i)?.link.as_ref()).map(|l| l.id.clone()) else { return };
+    let (Some(index), Some(entry)) = (&a.index, &a.level_entry) else { return };
+    let key = portal_storage_key(index, entry);
+    if value.is_empty() {
+        a.portal_targets.remove(&id);
+    } else if value != entry.dir && index.levels.iter().any(|l| l.dir == value && l.objects.is_some()) {
+        a.portal_targets.insert(id, value);
+    }
+    if let Ok(targets) = serde_json::to_string(&a.portal_targets) { local_set(&key, &targets); }
+    if let Some(p) = &a.payload { build_markers(&p.markers, &a); }
+    drop(a);
+    render_portal_destination();
+}
+
 /// Create one floating label per point of interest (positions are updated
 /// every frame by `update_markers`).
-fn build_markers(markers: &[sky_render::payload::MapMarker], titles: &std::collections::HashMap<String, String>, levels: &[LevelEntry]) {
+fn build_markers(markers: &[MapMarker], a: &App) {
     let root = by_id("markers");
     root.set_inner_html("");
     let en = js_sys::Reflect::get(&window(), &"skyLang".into()).ok().and_then(|v| v.as_string()).as_deref() == Some("en");
     for (i, m) in markers.iter().enumerate() {
+        let destination = portal_destination(a, m);
         let (icon, zh, en_name) = match m.kind {
             0 => ("S", "存档点", "Checkpoint"),
             1 => ("→", "传送", "Portal"),
@@ -1694,11 +2322,13 @@ fn build_markers(markers: &[sky_render::payload::MapMarker], titles: &std::colle
         el.set_class_name(&format!("marker k{}", m.kind));
         let _ = el.set_attribute("data-i", &i.to_string());
         let name = if en { en_name } else { zh };
-        let label = match titles.get(&m.label.to_ascii_lowercase()) {
-            Some(t) if m.kind == 1 && zh_first() => t.clone(),
-            Some(t) if m.kind == 1 => format!("{}（{t}）", m.label),
-            _ => m.label.clone(),
-        };
+        let label = destination.map_or_else(|| m.label.clone(), |level| {
+            match a.level_titles.get(&level.name.to_ascii_lowercase()) {
+                Some(t) if zh_first() => t.clone(),
+                Some(t) => format!("{}（{t}）", level.name),
+                None => level.name.clone(),
+            }
+        });
         let text = if label.is_empty() { name.to_string() } else { format!("{name} · {label}") };
         el.set_inner_html(&format!(
             "<span class=\"ic\">{icon}</span><span class=\"nm\">{}</span><span class=\"xyz\"><span>X {:.1}</span><span>Y {:.1}</span><span>Z {:.1}</span></span>",
@@ -1707,24 +2337,15 @@ fn build_markers(markers: &[sky_render::payload::MapMarker], titles: &std::colle
             m.pos[1],
             m.pos[2]
         ));
-        // Left-click a portal marker → open the level it leads to.
-        if m.kind == 1 && !m.label.is_empty() {
-            let target = m.label.clone();
-            let found = levels.iter().any(|l| l.name.eq_ignore_ascii_case(&target));
-            if found {
-                el.set_class_name(&format!("marker k{} go", m.kind));
-                let _ = el.set_attribute("title", if en { "Click to travel" } else { "左键传送" });
-                on(&el, "click", move |e: MouseEvent| {
-                    if e.button() != 0 {
-                        return;
-                    }
+        if destination.is_some() {
+            el.set_class_name(&format!("marker k{} go", m.kind));
+            let _ = el.set_attribute("title", if en { "Click to travel" } else { "左键传送" });
+            on(&el, "click", move |e: MouseEvent| {
+                if e.button() == 0 {
                     e.stop_propagation();
-                    let entry = app().borrow().index.as_ref().and_then(|i| i.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&target)).cloned());
-                    if let Some(entry) = entry {
-                        open_level(entry);
-                    }
-                });
-            }
+                    travel_portal(i);
+                }
+            });
         }
         let _ = root.append_child(&el);
     }
@@ -1737,6 +2358,9 @@ pub fn update_markers(markers: &[sky_render::payload::MapMarker], cam: &sky_rend
         return;
     }
     let vp = cam.view_proj_gl();
+    // A still camera needs no DOM writes (each write re-styles the marker layer).
+    let key = (vp.to_cols_array().map(f32::to_bits), css_w.to_bits(), css_h.to_bits(), markers.len(), root.child_element_count());
+    if MARKER_KEY.with(|k| k.replace(Some(key)) == Some(key)) { return; }
     let kids = root.child_nodes();
     for (i, m) in markers.iter().enumerate() {
         let Some(el) = kids.item(i as u32) else { break };
@@ -1760,6 +2384,10 @@ pub fn update_markers(markers: &[sky_render::payload::MapMarker], cam: &sky_rend
         let _ = style.set_property("transform", &format!("translate({sx:.1}px, {sy:.1}px) translate(-50%, -100%)"));
         let _ = style.set_property("opacity", &format!("{:.2}", (1.0 - dist / 600.0).clamp(0.35, 1.0)));
     }
+}
+
+thread_local! {
+    static MARKER_KEY: std::cell::Cell<Option<([u32; 16], u32, u32, usize, u32)>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -1842,7 +2470,8 @@ pub fn toggle_walk() {
     let on_ = {
         let a = app();
         let mut a = a.borrow_mut();
-        if a.walker.is_some() {
+        a.cam.reset_bodycam();
+        let on_ = if a.walker.is_some() {
             a.walker = None;
             false
         } else {
@@ -1851,7 +2480,8 @@ pub fn toggle_walk() {
             let w = crate::walk::Walker::spawn(&a.collision, eye, spawn);
             a.walker = Some(w);
             true
-        }
+        };
+        on_
     };
     let _ = by_id("btn-walk").set_attribute("aria-pressed", if on_ { "true" } else { "false" });
     let n = app().borrow().collision.triangle_count();

@@ -1,7 +1,28 @@
-use glam::{EulerRot, Mat3, Mat4, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
+use sky_core::scene_edits::ObjectKeyframe;
 use sky_formats::level::BinMotion;
 
-pub(crate) enum Motion {
+/// Sample validated, strictly ordered keys. The caller controls looping.
+pub fn sample_object_keys(keys: &[ObjectKeyframe], time: f32) -> Option<(Vec3, Quat, Vec3)> {
+    let first = keys.first()?;
+    let last = keys.last()?;
+    let rotation = |key: &ObjectKeyframe| {
+        let [x, y, z] = key.rotation;
+        Quat::from_euler(EulerRot::XYZ, x, y, z)
+    };
+    let i = keys.partition_point(|key| key.time < time);
+    if i == 0 || i == keys.len() || keys[i].time == time {
+        let key = keys.get(i).unwrap_or(last);
+        return Some((key.position.into(), rotation(key), key.scale.into()));
+    }
+    let a = &keys[i - 1];
+    let b = &keys[i];
+    let t = (time.clamp(first.time, last.time) - a.time) / (b.time - a.time);
+    Some((Vec3::from(a.position).lerp(b.position.into(), t), rotation(a).slerp(rotation(b), t),
+          Vec3::from(a.scale).lerp(b.scale.into(), t)))
+}
+
+pub enum Motion {
     Rotate { pivot: Vec3, basis: Mat3, rate: Vec3 },
     Rail {
         origin: Vec3,
@@ -16,7 +37,7 @@ pub(crate) enum Motion {
 }
 
 impl Motion {
-    pub(crate) fn new(source: &BinMotion) -> Option<Self> {
+    pub fn new(source: &BinMotion) -> Option<Self> {
         match source {
             BinMotion::Rotate { anchor, degrees_per_second } => {
                 let anchor = Mat4::from_cols_array(anchor);
@@ -81,7 +102,7 @@ impl Motion {
         }
     }
 
-    pub(crate) fn apply(&self, model: Mat4, time: f32) -> Mat4 {
+    pub fn apply(&self, model: Mat4, time: f32) -> Mat4 {
         match self {
             Self::Rotate { pivot, basis, rate } => {
                 let angle = *rate * time;
@@ -96,11 +117,23 @@ impl Motion {
                 let i = samples.partition_point(|(s, _)| *s < distance).clamp(1, samples.len() - 1);
                 let (s0, p0) = samples[i - 1];
                 let (s1, p1) = samples[i];
-                let destination = p0.lerp(p1, (distance - s0) / (s1 - s0));
+                let k = (distance - s0) / (s1 - s0);
+                let destination = p0.lerp(p1, k);
                 let offset = destination - *origin;
                 let translate = Vec3::from(std::array::from_fn::<_, 3, _>(|axis| if axes[axis] { offset[axis] } else { 0.0 }));
                 if let (true, Some(inverse_basis)) = (*orient, inverse_basis) {
-                    let forward = (p1 - p0).normalize() * speed.signum();
+                    // Blend the tangents at adjacent spline samples so orientation
+                    // advances every frame instead of jumping at sample boundaries.
+                    let tangent = |j: usize| {
+                        let last = samples.len() - 1;
+                        let prev = if j == 0 && *looping { last - 1 } else { j.saturating_sub(1) };
+                        let next = if j == last && *looping { 1 } else { (j + 1).min(last) };
+                        let incoming = (samples[j].1 - samples[prev].1).normalize_or_zero();
+                        let outgoing = (samples[next].1 - samples[j].1).normalize_or_zero();
+                        (incoming + outgoing).normalize_or_zero()
+                    };
+                    let forward = tangent(i - 1).lerp(tangent(i), k).try_normalize()
+                        .unwrap_or_else(|| (p1 - p0).normalize()) * speed.signum();
                     let right = Vec3::Y.cross(forward).try_normalize().unwrap_or(Vec3::X);
                     let up = forward.cross(right).normalize();
                     return Mat4::from_translation(*origin + translate)
@@ -114,4 +147,61 @@ impl Motion {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn transform_keys_hold_endpoints_and_interpolate_at_authored_times() {
+    let a = ObjectKeyframe { time: 0.0, position: [0.0; 3], rotation: [0.0, 170f32.to_radians(), 0.0], scale: [1.0; 3] };
+    let b = ObjectKeyframe { time: 2.0, position: [2.0, 0.0, 0.0], rotation: [0.0, -170f32.to_radians(), 0.0], scale: [1.0, 3.0, 1.0] };
+    let c = ObjectKeyframe { time: 8.0, ..b };
+    let keys = [a, b, c];
+    let (position, rotation, scale) = sample_object_keys(&keys, 1.0).unwrap();
+    assert_eq!(position, Vec3::X);
+    assert_eq!(scale, Vec3::new(1.0, 2.0, 1.0));
+    assert!((rotation * Vec3::Z).abs_diff_eq(-Vec3::Z, 1e-5));
+    assert_eq!(sample_object_keys(&keys, -1.0), sample_object_keys(&keys, 0.0));
+    assert_eq!(sample_object_keys(&keys, 2.0), sample_object_keys(&keys, 100.0));
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_scene_stays_v5_until_trs_keys_are_saved_and_reloaded() {
+    use sky_core::scene_edits::{AnimationTarget, SceneEdits};
+    let v5 = r#"{"version":5,"library":"lib","level":"level","next_id":1,"nodes":[],"animations":[{"target":{"kind":"original_instance","index":0},"points":[[0,0,0],[1,0,0]],"duration":2,"looping":false,"orient":false,"enabled":true}]}"#;
+    let mut scene: SceneEdits = serde_json::from_str(v5).unwrap();
+    let target = AnimationTarget::OriginalInstance(0);
+    let mut track = scene.animation(target).unwrap().clone();
+    assert!(track.keyframes.is_empty());
+    let saved = serde_json::to_value(&scene).unwrap();
+    assert_eq!(saved["version"], 5);
+    assert!(saved["animations"][0].get("keyframes").is_none());
+    let start = ObjectKeyframe { time: 0.0, position: [0.0; 3], rotation: [0.0; 3], scale: [1.0; 3] };
+    track.points.clear();
+    track.keyframes = vec![start, ObjectKeyframe { time: 2.0, rotation: [0.1, 0.5, -0.1], scale: [1.0, 2.5, 3.0], ..start }];
+    scene.upsert_animation(track.clone()).unwrap();
+    let mut saved = serde_json::to_value(&scene).unwrap();
+    assert_eq!(saved["version"], 6);
+    let loaded: SceneEdits = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(loaded.animation(target), Some(&track));
+    saved["version"] = 5.into();
+    assert!(serde_json::from_value::<SceneEdits>(saved).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn rail_heading_is_continuous_at_sample_boundaries() {
+    let rail = Motion::Rail {
+        origin: Vec3::ZERO,
+        samples: vec![(0.0, Vec3::ZERO), (1.0, Vec3::Z), (2.0, Vec3::Z + Vec3::X)],
+        speed: 1.0,
+        looping: false,
+        orient: true,
+        inverse_basis: Some(Mat3::IDENTITY),
+        start: 0.0,
+        axes: [true; 3],
+    };
+    let before = rail.apply(Mat4::IDENTITY, 0.999);
+    let after = rail.apply(Mat4::IDENTITY, 1.001);
+    assert!(before.z_axis.distance(after.z_axis) < 0.01);
 }

@@ -1,6 +1,5 @@
 //! KTX → WebGL texture upload. Compressed formats go straight to the GPU when
-//! the matching extension exists; otherwise the texture is reported as
-//! unsupported so the worker can CPU-decode it (see `TextureData::rgba`).
+//! the matching extension exists.
 
 use serde::{Deserialize, Serialize};
 use web_sys::{WebGl2RenderingContext as GL, WebGlTexture};
@@ -25,6 +24,7 @@ pub fn supported(caps: &Caps, internal_format: u32) -> bool {
         COMPRESSED_RGBA_BPTC_UNORM | COMPRESSED_SRGB_ALPHA_BPTC_UNORM => caps.bptc,
         COMPRESSED_RED_RGTC1 | COMPRESSED_SIGNED_RED_RGTC1 | COMPRESSED_RG_RGTC2 => caps.rgtc,
         0x83F1 | 0x83F3 => caps.s3tc,
+        0x9270..=0x9279 => caps.etc, // EAC / ETC2
         GL::RGBA8 | GL::SRGB8_ALPHA8 => true,
         _ => false,
     }

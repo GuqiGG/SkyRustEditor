@@ -1,4 +1,4 @@
-# 当前状态（2026-11-18）
+# 当前状态（2026-11-19）
 
 > 这一页是"现在做到哪了"的唯一入口。每完成一项就改这里；详细过程写进 [PROGRESS.md](PROGRESS.md)（开发日志，最新在上）。
 > 标记：✅ 完成并验证 · 🟡 能用但有已知问题 · ❌ 未做
@@ -10,9 +10,11 @@
 | 地形 SandSh / GrassSh / RockFaceSh / SnowSh … | ✅ | `official.rs`，GEO0 逐顶点烘焙光；材质表 `data/semantics.json` |
 | 天空盒、大气散射、平均天空色 | ✅ | `atmosphere.rs`（逆向 sub_14193F9C0 / sub_141937560） |
 | 体积云 + 雾合成（CloudDepth → CloudFluffy → FogUpsampleHalf → CloudBlur → FogUpsample） | ✅ | `clouds.rs` |
+| 局部体积雾 FogVolume | ❌ | 水试炼的雾圆柱遮罩已修复。代理网格不再参与普通及烘焙光视图的场景绘制，局部体积雾渲染待接入。见 [水试炼渲染排查](WATER_TRIAL_RENDERING.md) |
 | Fxaa → CompositeHDR → Tonemap | ✅ | `clouds.rs` / `tonemap.rs` |
 | 自动曝光（官方 LumFeedback 算法） | 🟡 | 每帧同步 readPixels，拖慢帧率（见"性能"） |
 | 海面 Ocean | ✅ | `clouds.rs` draw_ocean |
+| 蜡烛、火焰与光之翼 | 🟡 | 使用安装资源的网格和官方着色器。蜡烛类型、火焰输入和无网格链接的光之翼使用预览映射，详见 [开发日志](PROGRESS.md) |
 | 模型官方材质（不透明 / 贴花 / 半透明层 rtAlpha → FogUpsample） | ✅ | `models.rs`；半透明逐实例排序 |
 | LOD0 逐顶点烘焙光 | ✅ | 发白的根因是 u_pointLight 少除 1000，已修（小农舍、珍珠岛恢复正常） |
 | 地形材质模型（非自定义 LevelMaterial / *ShMesh：RockFaceShMesh 等） | ✅ | 按材质编号取地形着色器 Mesh 变体、贴图与颜色（暴风眼岩石） |
@@ -34,6 +36,8 @@
 
 ## 编辑器界面
 
+> 2026-11-20：标题页和开始到选图已通过浏览器与 WebView2 实测。iOS LA 0.1.7 已导入资源库提供实时 TitleWater，Steam 资源缺少该关卡时使用静态背景。见 [标题预览 EXE](../dist/SkyEditor-TitlePreview.exe) 和 [开发日志](PROGRESS.md)。
+
 | 项目 | 状态 |
 |---|---|
 | 磨砂悬浮面板、图层 / 地图分开、F1 隐藏界面 | ✅ |
@@ -45,7 +49,7 @@
 | 中英切换 | 🟡 只覆盖静态文字 |
 | 运镜：关键帧时间轴、平滑插值（含倾斜）、逐帧导出 MP4（WebCodecs，不掉帧） | ✅ |
 | Q/E 倾斜镜头、R 回正、T 切换升降 | ✅ |
-| 真实模式（重力 / 碰撞行走，G） | ✅ |
+| 真实模式（G，碰撞行走、体积手电、录像标记，C / 滚轮变焦） | ✅ |
 | 选择 / 移动 / 雕刻 | ❌ |
 
 ## 已知问题与调查结论

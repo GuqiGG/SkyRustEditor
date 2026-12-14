@@ -151,7 +151,7 @@ impl OfficialSky {
         fill_frame(fu, cam, env, time, size.0 as f32, size.1 as f32);
         fu.upload(gl, &self.frame_buf);
 
-        gl.use_program(Some(&prog.program));
+        crate::gl::use_program(&gl, Some(&prog.program));
         gl.disable(GL::DEPTH_TEST);
         gl.depth_mask(false);
         gl.disable(GL::CULL_FACE);
@@ -171,8 +171,8 @@ impl OfficialSky {
             for (stage, b, _) in &prog.blocks {
                 let slot = stage * SLOT_STRIDE + b.binding;
                 match b.ref_name.as_str() {
-                    "PerFrameUniforms" => gl.bind_buffer_base(GL::UNIFORM_BUFFER, slot, Some(&self.frame_buf)),
-                    "PerObjectUniforms" => gl.bind_buffer_base(GL::UNIFORM_BUFFER, slot, Some(if *stage == 0 { &it.obj_vs } else { &it.obj_fs })),
+                    "PerFrameUniforms" => crate::gl::bind_ubo_base(&gl, slot, Some(&self.frame_buf)),
+                    "PerObjectUniforms" => crate::gl::bind_ubo_base(&gl, slot, Some(if *stage == 0 { &it.obj_vs } else { &it.obj_fs })),
                     _ => {}
                 }
             }

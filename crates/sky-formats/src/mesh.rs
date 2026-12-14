@@ -44,6 +44,8 @@ use sky_core::{Error, Reader, Result};
 use crate::lz4;
 
 pub const VERSION: u32 = 0x20;
+const ANDROID_VERSION: u32 = 0x1c;
+const IOS_VERSION: u32 = 0x17;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MeshLod {
@@ -146,6 +148,12 @@ fn parse_skeleton(tail: &[u8]) -> Result<Skeleton> {
         }
         let parent = r.u32()? as i32 - 1;
         bones.push(Bone { name, parent, inv_bind: m });
+    }
+    // Outfit parts (StripAnim) end right after the bone table: no rest pose, no clip. They are
+    // posed by an action pack; the bind pose is the identity rest.
+    if r.remaining() == 0 {
+        let identity = Trs { s: [1.0; 3], q: [0.0, 0.0, 0.0, 1.0], t: [0.0; 3] };
+        return Ok(Skeleton { bones, rest: vec![identity; nb], fps: if fps > 0.0 { fps } else { 30.0 }, frames: Vec::new(), clip_trailing: 0 });
     }
     let rest = (0..nb).map(|_| read_trs(&mut r)).collect::<Result<Vec<_>>>()?;
     let mut sk = Skeleton { bones, rest, fps: if fps > 0.0 { fps } else { 30.0 }, frames: Vec::new(), clip_trailing: 0 };
@@ -263,6 +271,9 @@ impl Mesh {
     pub fn parse(data: &[u8]) -> Result<Mesh> {
         let mut r = Reader::new(data);
         let version = r.u32()?;
+        if matches!(version, ANDROID_VERSION | IOS_VERSION) {
+            return parse_mobile(data, r, version);
+        }
         if version != VERSION {
             return Err(Error::unsupported(format!("mesh version {version:#x} (expected {VERSION:#x})")));
         }
@@ -295,6 +306,94 @@ impl Mesh {
         let skeleton = if skinned && lz == 1 { data.get(0x5A + csize..).and_then(|t| parse_skeleton(t).ok()) } else { None };
         Ok(Mesh { name, skinned, lods, skeleton })
     }
+}
+
+// Android v28 stores LZ4 LODs before the skeleton. iOS v23 stores raw
+// LODs after an inline rig (and optional compressed clip).
+fn parse_mobile(data: &[u8], mut r: Reader, version: u32) -> Result<Mesh> {
+    let android = version == ANDROID_VERSION;
+    let name = r.fixed_str(64)?;
+    let lod_count = r.u32()?;
+    if lod_count == 0 || lod_count > 16 {
+        return Err(Error::invalid(format!("implausible mobile LOD count {lod_count}")));
+    }
+    let skinned;
+    let payload;
+    let skeleton;
+    let mut lod_reader = if android {
+        skinned = r.u8()? & 1 != 0;
+        r.skip(1)?;
+        let compression = r.u32()?;
+        let compressed_size = r.u32()? as usize;
+        let raw_size = r.u32()? as usize;
+        if compression != 1 {
+            return Err(Error::unsupported("Android v28 mesh compression"));
+        }
+        payload = lz4::decompress_block(r.bytes(compressed_size)?, raw_size)?;
+        skeleton = if skinned {
+            parse_skeleton(&data[r.pos()..]).ok()
+        } else {
+            None
+        };
+        Reader::new(&payload)
+    } else {
+        let bone_count = r.u32()? as usize;
+        let frames = r.u32()?;
+        let _fps = r.f32()?;
+        r.skip(1)?;
+        skinned = bone_count != 0;
+        if bone_count > 512 {
+            return Err(Error::invalid("implausible iOS bone count"));
+        }
+        if frames > 0 {
+            let clip_size = r.u32()? as usize;
+            r.skip(clip_size)?;
+        }
+        r.skip(bone_count * 132)?;
+        // shortcut: render the authored bind mesh, until the old rig and clip format is decoded.
+        skeleton = None;
+        r
+    };
+    let mut lods = Vec::with_capacity(lod_count as usize);
+    for i in 0..lod_count {
+        match parse_mobile_lod(&mut lod_reader, android, skinned) {
+            Ok(lod) => lods.push(lod),
+            Err(_) if i > 0 => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Mesh { name, skinned, lods, skeleton })
+}
+
+fn parse_mobile_lod(r: &mut Reader, android: bool, skinned: bool) -> Result<MeshLod> {
+    let distance = r.f32()?;
+    let bounds_min = r.vec3()?;
+    let bounds_max = r.vec3()?;
+    if android {
+        r.skip(24)?; // Position quantization bounds, unused for the raw position stream.
+    }
+    let vc = r.u32()? as usize;
+    let ic = r.u32()? as usize;
+    r.skip(8)?;
+    let edge_count = r.u32()? as usize;
+    let edge_vertex_count = r.u32()? as usize;
+    r.skip(20)?;
+    if vc > 4_000_000 || ic > 30_000_000 {
+        return Err(Error::invalid(format!("implausible mobile counts vc={vc} ic={ic}")));
+    }
+    let positions = r.bytes(vc * 16)?.to_vec();
+    let normals = r.bytes(vc * 4)?.to_vec();
+    let uvs = r.bytes(vc * 16)?.to_vec();
+    let skin = if skinned { r.bytes(vc * 8)?.to_vec() } else { Vec::new() };
+    let indices = r.bytes(ic * 4)?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+    if let Some(&bad) = indices.iter().find(|&&i| i as usize >= vc) {
+        return Err(Error::invalid(format!("mobile index {bad} out of range ({vc} vertices)")));
+    }
+    r.skip(ic * 4 + vc * 8)?;
+    for count in [edge_count, edge_vertex_count] {
+        r.skip(count.checked_mul(4).ok_or_else(|| Error::invalid("mobile edge stream size"))?)?;
+    }
+    Ok(MeshLod { distance, bounds_min, bounds_max, vertex_count: vc as u32, positions, normals, normals_stripped: false, uvs, skin, indices })
 }
 
 fn parse_lod(p: &mut Reader, skinned: bool) -> Result<MeshLod> {
@@ -405,9 +504,57 @@ fn parse_lod(p: &mut Reader, skinned: bool) -> Result<MeshLod> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn mobile_lods_keep_authored_vertex_color_and_reject_bad_indices() {
+        for android in [false, true] {
+            let header = if android { 96 } else { 72 };
+            let counts = if android { 52 } else { 28 };
+            let mut raw = vec![0; header + 44 + 3 * 8];
+            raw[counts..counts + 4].copy_from_slice(&1u32.to_le_bytes());
+            raw[counts + 4..counts + 8].copy_from_slice(&3u32.to_le_bytes());
+            raw[header + 12..header + 16].copy_from_slice(&[53, 92, 128, 171]);
+            let mut data = Vec::from(if android { super::ANDROID_VERSION } else { super::IOS_VERSION }.to_le_bytes());
+            data.resize(68, 0);
+            data.extend_from_slice(&1u32.to_le_bytes());
+            data.resize(if android { 86 } else { 85 }, 0);
+            if android {
+                let packed = [0xf0, (raw.len() - 15) as u8];
+                data[74..78].copy_from_slice(&1u32.to_le_bytes());
+                data[78..82].copy_from_slice(&((raw.len() + packed.len()) as u32).to_le_bytes());
+                data[82..86].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+                data.extend(packed);
+            }
+            data.extend(&raw);
+            let mesh = super::Mesh::parse(&data).unwrap();
+            assert_eq!(&mesh.lod0().positions[12..], &[53, 92, 128, 171]);
+            assert_eq!(mesh.lod0().indices, [0, 0, 0]);
+            let index_byte = data.len() - raw.len() + header + 36;
+            data[index_byte] = 1;
+            assert!(super::Mesh::parse(&data).is_err());
+        }
+    }
+
+    #[test]
     fn half() {
         assert_eq!(super::f16_bits(1.0), 0x3C00);
         assert_eq!(super::f16_bits(0.5), 0x3800);
         assert_eq!(super::f16_bits(-2.0), 0xC000);
+    }
+}
+
+#[cfg(test)]
+mod outfit_skeleton_probe {
+    #[test]
+    #[ignore = "requires SKY_TEST_STEAM_ASSETS"]
+    fn strip_anim_outfit_skeleton() {
+        let root = std::path::PathBuf::from(std::env::var_os("SKY_TEST_STEAM_ASSETS").unwrap()).join("initial/Data/Meshes/Bin");
+        for name in ["Body_ClassicPants_StripAnim_CompOcc_ZipPos_ZipUvs_StripUv13_StripNorm.mesh", "Body_AP04CozyPants_StripAnim_CompOcc_ZipPos_ZipUvs_StripNorm.mesh"] {
+            let data = std::fs::read(root.join(name)).unwrap();
+            let r = sky_core::Reader::new(&data);
+            let _ = r;
+            let csize = u32::from_le_bytes(data[0x52..0x56].try_into().unwrap()) as usize;
+            let tail = &data[0x5A + csize..];
+            let sk = super::parse_skeleton(tail).unwrap();
+            assert_eq!((sk.bones.len(), sk.frames.len()), (127, 0), "{name}");
+        }
     }
 }

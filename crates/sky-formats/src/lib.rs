@@ -10,6 +10,8 @@
 //! - `baked`       `BstBaked.meshes` GEO0         — parsed; LOD0/METR pending
 //! - `level`       renderable view over TGCL      — mesh instances, materials
 
+pub mod actionbar;
+pub mod animpack;
 pub mod baked;
 pub mod ktx;
 pub mod level;
@@ -17,8 +19,10 @@ pub mod luadefs;
 pub mod clouds;
 pub mod lz4;
 pub mod mesh;
+pub mod mesh_write;
 pub mod motion;
 pub mod meshopt;
+pub mod pvr;
 pub mod shader_ref;
 pub mod tgcl;
 pub mod vol;

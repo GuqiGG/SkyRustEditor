@@ -13,7 +13,7 @@ fn refs(object: ObjView<'_>, field: &str) -> Vec<u32> {
     }
 }
 
-fn targets(object: ObjView<'_>, field: &str) -> Vec<u32> {
+pub(crate) fn targets(object: ObjView<'_>, field: &str) -> Vec<u32> {
     let mut pending = refs(object, field);
     pending.reverse();
     let mut seen = HashSet::new();
@@ -54,17 +54,19 @@ fn anchor(object: ObjView<'_>) -> Option<[f32; 16]> {
     ])
 }
 
-pub fn bind(t: &Tgcl, instances: &mut [MeshInstance]) {
-    let by_object: HashMap<_, _> = instances.iter().enumerate().map(|(i, v)| (v.object, i)).collect();
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+pub fn bind<'a>(t: &Tgcl, instances: &'a mut [MeshInstance], water: impl IntoIterator<Item = (u32, &'a mut Vec<BinMotion>)>) {
+    let mut by_object: HashMap<_, _> = instances.iter_mut().map(|v| (v.object, &mut v.motion)).collect();
+    by_object.extend(water);
+    let mut children: HashMap<u32, Vec<(u32, bool)>> = HashMap::new();
     for parent in t.objects_of("Parent").filter(|p| {
         p.bool("enabled").unwrap_or(true) && p.bool("relative").unwrap_or(true)
-            && p.bool("parentPos").unwrap_or(true) && p.bool("parentRot").unwrap_or(true)
+            && p.bool("parentPos").unwrap_or(true)
             && !p.bool("useJoints").unwrap_or(false) && !p.bool("useAvatar").unwrap_or(false)
     }) {
         let descendants = targets(parent, "children");
         for index in targets(parent, "parent") {
-            children.entry(index).or_default().extend(&descendants);
+            let inherit_rotation = parent.bool("parentRot").unwrap_or(true);
+            children.entry(index).or_default().extend(descendants.iter().map(|&i| (i, inherit_rotation)));
         }
     }
     for kind in ["RotateObject", "MoveObjectAlongRail"] {
@@ -112,10 +114,13 @@ pub fn bind(t: &Tgcl, instances: &mut [MeshInstance]) {
                     if !seen.insert(index) {
                         continue;
                     }
-                    if let Some(&slot) = by_object.get(&index) {
-                        instances[slot].motion.push(motion.clone());
+                    if let Some(motions) = by_object.get_mut(&index) {
+                        motions.push(motion.clone());
                     }
-                    pending.extend(children.get(&index).into_iter().flatten().copied());
+                    let translation_only = matches!(&motion, BinMotion::Rail { orient: false, .. });
+                    pending.extend(children.get(&index).into_iter().flatten().filter_map(|&(child, inherit_rotation)| {
+                        (inherit_rotation || translation_only).then_some(child)
+                    }));
                 }
             }
         }

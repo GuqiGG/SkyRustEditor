@@ -123,6 +123,54 @@ fn main() -> anyhow::Result<()> {
         Some("shaders") => level_shaders(&resolve(&args[2])?, &args[3]),
         Some("env") => dump_env(&resolve(&args[2])?, &args[3]),
         Some("type") => dump_type(&resolve(&args[2])?, &args[3], &args[4]),
+        // meshinfo <file.mesh>: LOD levels with switch distance, vertex and triangle counts.
+        Some("meshinfo") => {
+            let m = sky_formats::mesh::Mesh::parse(&std::fs::read(&args[2])?)?;
+            println!("{} skinned={} lods={}", m.name, m.skinned, m.lods.len());
+            for (i, l) in m.lods.iter().enumerate() {
+                println!("  LOD{i}: distance {} verts {} tris {}", l.distance, l.vertex_count, l.indices.len() / 3);
+                for v in l.positions.chunks_exact(16).take(6) { println!("    color bytes {:?}", &v[12..16]); }
+            }
+            Ok(())
+        }
+        // field <assets> <level> <fieldName>: which object types carry this field, and how many objects.
+        Some("motes") => {
+            let root = resolve(&args[2])?;
+            let idx = AssetIndex::build(walk(&root));
+            let l = idx.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&args[3])).ok_or_else(|| anyhow::anyhow!("no level"))?;
+            let t = Tgcl::parse(&std::fs::read(root.join(l.objects.as_ref().unwrap()))?)?;
+            for o in t.objects_of("SpawnMotes") {
+                let m = o.floats::<16>("transform").unwrap_or([0.0; 16]);
+                println!("auto={:?} n={:?} pos=({:.1},{:.1},{:.1})", o.bool("autoStart"), o.u32("number"), m[12], m[13], m[14]);
+            }
+            Ok(())
+        }
+        Some("patches") => {
+            let root = resolve(&args[2])?;
+            let idx = AssetIndex::build(walk(&root));
+            let l = idx.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&args[3])).ok_or_else(|| anyhow::anyhow!("no level"))?;
+            let t = Tgcl::parse(&std::fs::read(root.join(l.objects.as_ref().unwrap()))?)?;
+            for o in t.objects_of("FlowerPatch") {
+                println!("grow={:?} myst={:?} en={:?} pos={:?} scale={:?} type={:?} shape={:?} density={:?} mat={:?} size={:?}-{:?} h={:?}-{:?} cmin={:?}",
+                    o.f32("growPercentage"), o.bool("mysticalSpherePatch"), o.bool("enabled"), o.floats::<4>("pos"), o.floats::<4>("scale"), o.u32("type"), o.u32("shape"), o.f32("density"),
+                    o.pod("material").and_then(|m| m.first().copied()), o.f32("sizeMin"), o.f32("sizeMax"),
+                    o.f32("heightMin"), o.f32("heightMax"), o.floats::<4>("colorMin"));
+            }
+            Ok(())
+        }
+        Some("field") => {
+            let root = resolve(&args[2])?;
+            let idx = AssetIndex::build(walk(&root));
+            let l = idx.levels.iter().find(|l| l.name.eq_ignore_ascii_case(&args[3])).ok_or_else(|| anyhow::anyhow!("no level"))?;
+            let t = Tgcl::parse(&std::fs::read(root.join(l.objects.as_ref().unwrap()))?)?;
+            for ty in &t.types {
+                if ty.fields.iter().any(|f| f.name == args[4]) {
+                    println!("{} ({} objects): {}", ty.name, t.objects_of(&ty.name).count(),
+                        ty.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "));
+                }
+            }
+            Ok(())
+        }
         Some("types") => {
             let root = resolve(&args[2])?;
             let idx = AssetIndex::build(walk(&root));

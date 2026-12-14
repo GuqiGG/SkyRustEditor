@@ -9,3 +9,15 @@
 # Large local backups (not source)
 /Sky Rust Editor.zip
 *.zip
+
+# Third-party reference checkout (read-only, not ours to redistribute)
+/refs/
+# Personal tools / local configs, not part of Sky Rust Editor
+/crates/balance-float/
+/.blarc
+desktop.ini
+__pycache__/
+# Official game data / binaries (never redistribute game resources)
+/docs/home-handoff/native/
+/docs/home-handoff/offline/
+/web/wardrobe/

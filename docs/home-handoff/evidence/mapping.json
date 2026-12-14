@@ -1,0 +1,65 @@
+{
+  "originalSha256": "a53ddd8d93037bbe98109d635b70cdf02dc86eb938cc65e33839620675ce7c38",
+  "candidateSha256": "655374afca80c7407f0b8b9dec3eba52bd7b7bc72a3ac70ae12bd3ed57bbb2a0",
+  "candidateBytes": 1236523,
+  "originalObjects": 10094,
+  "candidateObjects": 10099,
+  "references": 34922,
+  "mapping": [
+    {
+      "id": 178,
+      "index": 10094,
+      "name": "BstNode_4000000178",
+      "resource": "CharSkyKid_Prop_MischiefChair",
+      "position": [
+        5.2958765,
+        0.40576077,
+        -10.681437
+      ]
+    },
+    {
+      "id": 179,
+      "index": 10095,
+      "name": "BstNode_4000000179",
+      "resource": "P_AP22StepStool",
+      "position": [
+        -1.0400736,
+        -0.22364616,
+        -11.021303
+      ]
+    },
+    {
+      "id": 180,
+      "index": 10096,
+      "name": "BstNode_4000000180",
+      "resource": "P_AP22StepStool",
+      "position": [
+        5.041789,
+        0.55801487,
+        -5.409659
+      ]
+    },
+    {
+      "id": 181,
+      "index": 10097,
+      "name": "BstNode_4000000181",
+      "resource": "P_AP22StepStool",
+      "position": [
+        6.662668,
+        0.71539974,
+        -2.2005467
+      ]
+    },
+    {
+      "id": 182,
+      "index": 10098,
+      "name": "BstNode_4000000182",
+      "resource": "P_AP22StepStool",
+      "position": [
+        6.905634,
+        0.73730755,
+        -2.290904
+      ]
+    }
+  ]
+}

@@ -147,7 +147,7 @@ impl FoamLines {
             self.uniforms = ProgramUniforms::new(gl, program).ok();
         }
         let u = self.uniforms.as_mut()?;
-        gl.use_program(Some(&program.program));
+        crate::gl::use_program(&gl, Some(&program.program));
         gl.bind_vertex_array(self.vao.as_ref());
         let viewport = [size.0, size.1, size.0.recip(), size.1.recip()];
         u.bind(gl, |kind, block| match kind {

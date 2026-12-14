@@ -1,10 +1,593 @@
 # 开发日志
 
+## 2026-11-26 衣柜 Rust 重做：第一阶段（数据层）
+
+用户要求：衣柜用 Rust 在我们自己的渲染器里重做，光崽要和原版一样（官方着色器、原版光影，欧若拉之翼等透明服装正确）；动作栏照原版三栏（站姿 / 叫声（不做）/ 动作），显示原版图标，1–4 级长按升级；可播放 / 暂停 / 循环；环绕默认关；天空盒（不要体积云，太卡）；抗锯齿；灯只能在光崽周围球面拖动；有粒子则显示。
+
+### 已完成（均用真实 Steam 文件测试）
+- **PC 动作包尖刺根因**：PC 版 animpack 骨骼记录里的逆绑定矩阵全是单位矩阵，真实逆绑定在网格自带骨架里（127 骨，名字一致，数值与手机包一致）。PC 包另多 `M_root`、`L_aux`。JS 衣柜已按此修好（`animState.ibm`）。
+- `sky-formats/src/animpack.rs`：animpack v10/11 解析与 LZ4 关键帧解码（两趟，缺帧按前→后→基础姿态补齐），`parse_list` 解析 `Meshes/Bin/AnimationList.dat`（pack → 动作名 + 全局起止帧）；`emote_parts` 识别 6 种表情等级写法（`_2`、`Lv1`、`EnterLv2`、`EndLv1`=Exit、`lvl`=1、`lv2`、`Emote_4`），跳过 NPC/Silent。9 个表情包共 402 段。地面状态包 136 个动作（`...HIGH` 少数结束帧比数据多 1，`pose()` 夹取）。
+- `sky-formats/src/actionbar.rs`：`UIPackedAtlas.lua` 的 `ImageRegion`（图标 → `UIPackedAtlasN` + uv），按命名配对：`UiEmoteAP07Gratitude` ↔ `gratitudeEmote*`，`UiEmoteStanceX` ↔ `idleStandX`（含别名表）。结果：站姿 13/15、动作 90 个（161 个等级）。叫声（UiEmoteCall*）不收。待补：挥手/鞠躬/指向等经典动作的别名。
+- 图标 ↔ 动作的官方对照表在 exe 里由代码构建（sub_141114430 只是 UI 图标注册，323 KB，不可反编译），所以用命名配对。
+- **官方 Avatar 着色器输入**（`Shaders/Bin/Avatar-13f.win.*`）：顶点只有 a_position/a_normal/a_uv0/a_uv1/a_color + `u_model`（**不吃骨骼**，引擎先蒙皮再画，正好接 `skinning.rs` GPU 蒙皮）；贴图 u_attribTex、u_diffuse1Tex、u_diffuse2Tex、u_normTex、u_lightCSTex、u_lightPRTex、u_probeCube；材质 u_diffuseColor、u_subsurfaceColor、u_outfitColor0、染色（u_primaryDyeApply 等）、u_emissionScale、u_tintColor…；PerFrame 与关卡模型同一套。OutfitDefs.json 1663 项，着色器多为 Avatar(1195)/AvatarCham/AvatarHairClipped/AvatarClipped/AvatarAlpha 等，Alpha 类走 Blended 组（透明）。
+
+### 第二阶段：光崽官方着色渲染（已出图，2026-11-26）
+- `?avatar=1`：`app.rs load_level` 在 `build_level` 前请求 `RequestBody::LoadAvatar`（worker `avatar.rs`：读 OutfitDefs.json 选默认套装 → MeshInstance{resource=mesh, shader=OutfitDefs.shader, params u_diffuse1Tex/u_attribTex/u_normTex, object ≥ u32::MAX-63}，解 CharKidAnimGroundState + AnimationList 取 idleStandNeutral 起始帧），部件并入 payload.instances，于是官方程序 Avatar/AvatarCham/AvatarHairClipped、贴图、网格都走关卡正常加载流程。放在关卡出生点，缩放 0.085（网格约 14 单位高）。
+- 渲染：`LevelGpu.avatar: Option<AvatarPose>`，`animate()` 中 `pose_avatar` 用动作包世界矩阵 × 网格骨架逆绑定生成调色板（按骨骼名，去 `Rig:` 前缀），GPU 蒙皮写回网格缓冲。
+- 关键修复：服装网格（StripAnim）的骨架块只有骨骼表（0x55 头 + 127×132 = 16849 字节），没有静止姿态和 clip，`mesh::parse_skeleton` 原来读到末尾报错被 `.ok()` 吞掉 → 骨架丢失、T 字姿势。现在遇到即返回仅骨骼的骨架。worker `load_mesh` 改为凡有蒙皮权重就保留骨架。
+- 遇境出生点实测：4 个部件（Body_ClassicPants / Hair_SideBraid / Mask_BasicA / Wing_Classic）官方着色、站姿正确，斗篷包裹、面具、头发与场景同一套光照。
+
+### 第三阶段：衣柜模式界面（2026-11-26）
+- 衣架按钮进入衣柜模式（`web/wardrobe-mode.js`，旧 iframe 衣柜不再挂载）：隐藏编辑器面板，`avatar_outfit` 把光崽加进当前地图（出生点），镜头对准正面（网格朝局部 −Z）。
+- Rust 导出（avatar.rs，经 boot.js 挂到 `window.skyAvatar`）：outfit / play / setPlaying / setLooping / state / focus / actionBar / dataDir。换装 `PreviewRenderer::set_avatar_parts` 增量替换（旧批次清空不删，保持批次下标），随后 `load_missing` 补译官方程序、补载网格与贴图。动作：`ensure_pack` 按需解码动作包；`tick` 每帧推进（Enter→Loop→Exit，循环时停在 Loop 段）。光崽部件不进步行碰撞。
+- 动作栏原版图标：UIPackedAtlasN.ktx 是 **BC4/RGTC1 单通道蒙版**（0x8DBB），页面用独立 WebGL2 解码后按 uv 裁切，白色 + alpha。dev 服务器资源路径带 `data/assets/` 前缀（页面用 GET 探测）。
+- 实测：站姿 13 个、动作栏原版图标与等级点显示正常；点 Deep Breath 1 级播放正确；换舞者裤增量生效。
+
+### 第四阶段：天空盒、拖灯、问题修复（2026-11-26）
+- 天空盒：`avatar_set_backdrop`（进入衣柜时）隐藏地形/云海/关卡模型/蜡烛/植被，只留光崽与官方天空、海面；`Batch.avatar` + `PreviewRenderer.avatar_only` 由 BatchFilter 过滤；退出恢复原开关。背景模式下**冻结自动曝光**（不然大面积海面把光崽过曝成纯白）。
+- 拖灯：`AvatarState.light`（EditorLight）随 placed_lights 进 light_tiles，官方 Avatar 着色器采样 u_lightCSTex/u_lightPRTex 被照亮。页面灯球：鼠标射线（`avatar_ray`）与以胸口为心、半径 1.4 m 的球求交，未交取最近点，y ≥ −0.15；拖动时显示投影球轮廓。强度 2.5、范围 4.5 m。
+- 修复「换多件衣服后只有头饰在动」：自带 clip 的部件（头饰等）在 animate 的 skin_batches 循环里被自身 clip 覆盖；光崽批次现在跳过该循环，只跟动作包。
+- 修复部分斗篷无材质：AvatarCham 有 `u_capeIntegrity` 磨损裁剪（默认 0 → 整片 discard），设 1；`color_override` 时 `base_hsv`[H,S,V] → `u_diffuseColor`。
+- 眼睛发光：Avatar.frag 自发光 = attrib.z × u_emissionScale，叠加在受光颜色上（× diffuse，`u_avatarSpirit`=0 时）；把 u_emissionScale 调到 12 眼睛仍暗、斗篷过曝 → 原版眼光不是这个通道，**待逆向**（exe/资源中 EyeGlowSphere 无引用，骨架无眼睛骨骼）。
+- 待做：动作里的道具与粒子（需逆向表情 → 道具/特效对照）；眼睛发光；透明服装验证。
+
+### 水印
+- `sky-editor/src/watermark.rs`：场景正中 10% 不透明度白字“SRE编辑器，认准GUQI”（宽度为视图 42%），在 `target.present` 之后画进 WebGL 画布本身，所以窗口画面、录制视频（captureStream）和逐帧导出（VideoFrame）都带水印，隐藏界面也去不掉。web-sys 新增 CanvasRenderingContext2d、TextMetrics 特性。
+
+### 下一步
+1. 在编辑器官方渲染器里加入“光崽”实体：OutfitDefs 选件 → 网格（LOD0）+ Avatar 系着色器 + 材质参数，GPU 蒙皮由 animpack 驱动（逆绑定取网格骨架）。
+2. Blended 组（AvatarAlpha 等）进半透明层，确保欧若拉之翼等透明。
+3. 衣柜场景：天空盒、抗锯齿、球面拖动灯；卡片 UI：服装、站姿 / 动作栏（原版图标从 UIPackedAtlas 裁切）、播放/暂停/循环；粒子最后。
+
+## 2026-11-25 晚：空气墙崩溃修复、官方 LOD 参数、光崽衣柜
+
+### 空气墙 / 应用遗漏（SkyEditor-WallFix.exe）
+- 空气墙原先额外注册 `SkyRust_Native_…` 别名指向同一 Cube.fbx 且 registerCollision=true（同一碰撞源注册两次，原版从无此写法），推断为崩溃原因；崩溃时日志已被后一次正常启动覆盖，**未实机确认**。现改为：目标关卡 Resources.lua 有完全相同的 `Cube` 注册时直接用 `Cube`（同原版隐形墙），否则才退回别名。Steam 真资源测试已断言遇境不再生成别名。
+- 灯光本就不写入游戏（列入遗漏），不会导致崩溃。
+- `placeable_binding`：shader≠MeshSlNoShadows、多义、法线被剥离时返回 None 继续走其他已验证路径，不再直接报错。`portable_shader`：去掉 BAKED 后 defines 按集合比较（原来要求顺序一致），其他字段仍须完全相同。
+- 新增只读诊断测试 `placement_diagnostics::survey_native_mesh_bindings`（全素材遍历，较慢）。
+
+### 官方 LOD 参数（已接入渲染器，2026-11-25 23:00）
+- IDA 已可用（用户激活后 idat 无头可跑；完整分析约 4 分钟，数据库 C:/Users/guqig/.local/re/Sky.exe.i64，411 MB）。脚本：find_refs.py（.pdata+RIP 相对引用快速定位）、quick_decomp.py、xref_dump.py、near_lod.py。
+- 字段注册 sub_141046060（LevelMesh）/ sub_1416A5E80（Beamo）：lodDists +0x50 默认 "(-1, -1, -1)"，lodPercents +0x60 默认 "(15, 8, 1.5)"，lodEnables +0x70 默认 "(1, 1, 1)"。
+- **运行时读取这些值的比较代码尚未找到**（按偏移扫描噪声大）。渲染器现按：第 i 级启用时，dists[i]≥0 则按距离，否则按“包围球直径占视口高度百分比 < percents[i]”切换，逐级检查，不满足即停（models.rs `official_lod`）。百分比的确切度量是推断。
+- `MeshInstance.lod: LodParams`（level.rs）从 LevelMesh / Beamo 读取，其他构造用官方默认。.mesh 自带的 switch distance 不再使用。
+
+### 官方 LOD 参数（旧记录）
+- 每个 `LevelMesh` / `Beamo` 对象自带 `lodEnables`、`lodPercents`、`lodDists`（各 Pod16 = 4×f32）。原版典型值：lodEnables=[1,1,1,0]，lodPercents=[15,8,1.5,0]，lodDists=[-1,-1,-1,0]。
+- 即官方按**屏幕占比百分比**切 LOD（15%/8%/1.5%），距离切换未启用（-1）。当前渲染器按 .mesh 的 switch distance 切，**与官方不符，待改**。“百分比”的确切定义（包围球直径占屏幕高度？是否乘 lodBias / 画质）需 IDA 核对；exe 中另有 `lodBias`、`u_lodScale` 字符串。
+- IDA 9.5 已装于 D:/IDA-pro，但 `idat` 报 “Cannot continue without a valid license”，需用户在 GUI 中激活。工作副本：C:/Users/guqig/.local/re/Sky.exe（+ autoexit.idc），尚无 .i64。
+- sky-tools 新增 `field <assets> <level> <fieldName>`：列出含该字段的对象类型及字段表。
+
+### 光崽衣柜 v3：动作切换、法线、天空体积云
+- **动作**：`Meshes/Bin/AnimationList.dat` 是动作清单：每个 pack 名后跟“长度前缀名字 + u32 起始帧 + u32 结束帧”（全局时间轴，相等为静态姿势）。animpack 里解码出的 “sets” 只是关键帧数据块，不是 clip（勿再按 set 切）。衣柜读 CharKidAnimGroundState 的 133 个动作（79 段动画 + 54 个姿势），工具栏下拉选择、播放/暂停，帧号 = 全局帧 − minFrame。仍用打包的手机版动作包（PC 版 127 骨 vs 手机 124 骨，mesh.js 解码 PC 包后蒙皮出尖刺，未修）。
+- **面数**：衣柜读的就是 LOD0（例：AP04CozyPants LOD0 2759 三角/LOD1 2034/LOD2 1286），游戏本身就是这个面数。“很低”的观感来自 StripNorm 网格法线被剥离、`computeVertexNormals` 在 UV 缝处不平滑；改为按位置焊接累加面法线（sky-core.js `weldedNormals`）。sky-tools 新增 `meshinfo <file>`。
+- **场景**：去掉平台，仅保留 ShadowMaterial 透明地面接投影；阴影 4096、PCFSoft、radius 6、bias。天空着色器：分时段配色（白天蔚蓝）、太阳盘+光晕、积云体积云光线步进（64 步，6 步自阴影，多次散射近似，云底暗云顶亮，前向散射银边，随时间飘动）。
+
+- **性能**：衣柜关闭时完全暂停渲染（`__wardrobePaused`，由 wardrobe-panel.js 设置），打开时限 60 fps。此前关闭后隐藏 iframe 仍在无垂直同步下全速画体积云，占用很高。构建 EXE 改为低优先级 `-j 8`。
+
+### 光崽衣柜 v2：读游戏目录 + 平台场景 + 磨砂 UI；关闭垂直同步
+- 桌面版 WebView2 附加参数 `--disable-gpu-vsync --disable-frame-rate-limit`（保留 wry 默认 `--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`），main.rs `with_additional_browser_args`。会出现画面撕裂、显卡占用升高。
+- 衣柜不再打包模型/贴图：`wardrobe.js` 读 `/__assets/__list.json` 建“小写文件名→路径”索引（优先 initial 包与 Images/Bin/BC），模型、贴图从当前游戏目录加载；状态卡显示“游戏资源 已连接/未找到”。web/wardrobe 85 MB → 17 MB（剩 outfitdefs + 图标 + 待机动画）。
+- PC 贴图是 BC7（0x8E8D）等，新增 `compressedKtx` 直接以 CompressedTexture 上传（BPTC / S3TC，全部 mip），原 ETC2/ASTC 软解保留。
+- 待机姿势仍用打包的手机版 CharKidAnimGroundState.animpack：PC 版动画包 mesh.js 解码后蒙皮出错（尖刺），PC 网格本身 T-pose 正确；按骨骼名匹配，所以手机动画套 PC 网格正常。
+- 场景：圆形石台（顶面 y=0）+ 内嵌光环 + 渐变天空穹顶（随环境预设变色），阴影落在台面。UI：3D 全屏，标题卡（左上）、服装面板（右侧）、工具栏（底部中央）均为磨砂卡片，emoji 按钮换线条 SVG；`web/wardrobe/frost.css`。外层弹层铺满窗口，左上角返回按钮。
+
+### 光崽衣柜（服装查看器）
+- 用户提供的 `Sky Tools/SKY衣柜源码.zip`（three.js 静态站：1029 模型、1252 图标、96 贴图）放入 `web/wardrobe/`（约 85 MB，随 EXE 嵌入，EXE 约 90+ MB）。
+- “编辑”按钮左侧新增衣架 SVG 按钮 `#wardrobe-toggle`，点开为磨砂全屏弹层 iframe（首次打开才加载），Esc / 关闭按钮 / 点遮罩关闭。`web/wardrobe-panel.js`、title.css 末尾样式。
+- 光崽模型逆向与衣柜系统本身：用户要求暂缓。
+
+## 2026-11-25 性能优化（CPU / LOD / 剔除）与界面磨砂统一
+
+### 发布
+- 依次构建 SkyEditor-WallLight / Frosted / Perf / Perf2 / Perf3 / Perf4.exe（均为普通 release，未加固、未做桌面启动冒烟；旧 EXE 保留）。最新 [SkyEditor-Perf4.exe](../dist/SkyEditor-Perf4.exe)，SHA-256 `BFDC8B2AFE543E50A14D8F5404E89B663E70C3583B822C8CF8D4B4B1D3D225F2`。204 项标准测试通过。
+- 用户机器上的实际 fps 尚未实测；本机内置浏览器窗格常被隐藏（帧率被节流到 1–30），帧率数字不可信，以下均以 WebGL 调用计数 / 绘制数为准。
+
+### 界面
+- 编辑工作区与除“项目管理器”外所有界面统一为无描边、无高光的磨砂样式（title.css 末尾 `--frost*` 变量块）；模糊 18px。
+- `body.perf-low`（自适应分辨率生效时）及触屏设备关闭 backdrop-filter，改用更不透明底色。
+- 素材卡片入场动画已移除：点任意素材会重建整个网格，动画会每次重播闪烁。
+
+### CPU 瓶颈结论
+- 原因不是计算量，而是每帧冗余 WebGL 状态调用：云野村庄同机位每帧 26,183 次调用 / ~1000 次绘制。
+- models.rs：带逐顶点烘焙光的物体每物体一个 VAO（原来每次绘制重设 3 个属性）；批内贴图槽相同则不重绑；贴图名查找与 VAO 查找不再分配字符串（新增 `ShaderParam::texture_ref`）。
+- gl.rs 新增状态缓存：`use_program`、`bind_ubo_range`、`bind_ubo_base` 跳过重复绑定，按 WebGL 上下文区分（缩略图渲染器另有上下文）。**所有着色器切换和 UBO 绑定必须走这几个包装函数**，否则缓存失准。贴图绑定（85 处，含上传用途）未纳入全局缓存，风险过高。
+- 自动曝光读回 64×64 → 32×32。
+- 地图标记镜头不动时不写 DOM，去掉单个标记的 backdrop 模糊。
+- 动态模糊只在运镜回放（timeline）和录制/导出时生效，平时导航不再多子帧渲染。
+- 自适应分辨率（viewport.rs `auto_step`）：每 0.5 s，fps<42 且 CPU 占帧时<60% 才降 10%（最低 50%）；降后 3 个窗口内 fps 未提升 10% 视为帧率上限（非 GPU），恢复并 30 s 内不再降；连续 4 个窗口 >56 fps 升回。录制/导出固定全分辨率。状态栏显示“自适应 xx%”。
+- 结果：调用 26,183 → 11,994（Perf3）。
+
+### 逐物体剔除 + LOD（Perf4）
+- 原来只按整批包围盒剔除，批里一个可见则整批全画。现在 models.rs `InstanceCull`：包围球（半径 ×1.5 余量）视锥外或屏幕半径 <1.5 px 不画；翅膀光晕与单物体高亮不剔除。
+- LOD：worker 原先只保留 LOD0。现在保留静态网格的 LOD1+（`payload::LodData`，`#[serde(default)]` 兼容旧缓存），GPU 端 `GpuLod`，绘制时按距离选级。
+- **LOD 的官方程度**：网格和切换距离是官方数据（.mesh 每级 LOD 头部 `f32 switch distance`）。**切换规则是自定的近似**：用相机到包围球中心的直线距离与该值比较；引擎是否按缩放修正、是否受画质影响、是否有切换滞回，均未逆向。远 LOD 顶点与 LOD0 逐顶点烘焙光不对应，改用该物体逐顶点光的平均值——近似，非原版处理。待办：IDA 找引擎选 LOD 的代码核对。
+- 调试开关：URL `?lod=0` / `?cull=0` 关闭对应功能（editor 通过 `sky_render::models::set_debug_flags` 传入）。
+- 实测（同机位，全关 → 全开）：云野村庄俯瞰 绘制 1,018 → 588，三角形 658k → 497k，调用 11,890 → 9,790；遇境近景 绘制 72 → 70。两处截图对比无可见差异。
+
+### 后续可选
+- 实例化合批（同模型同材质一次绘制）：需给官方着色器加逐实例变换，改动最大，手机版最需要。先等用户实测 Perf4 再定。
+- 剩余每帧约 2,200 次 UBO 绑定、2,200 对贴图绑定。
+
+## 2026-11-25 接续：空气墙／点光编辑器接线完成（未发布 EXE、未进游戏验收）
+
+- 工作区编译通过：`cargo check --workspace --all-targets`；标准测试 199 项全过（新增 sRGB↔线性颜色往返测试）。
+- Steam 真资源 `native_steam_barrier_and_light_policy_round_trip` 现已通过（SKY_TEST_STEAM_ASSETS=`D:/Steam/steamapps/common/Sky Children of the Light/data/assets`）。原失败是测试自身问题：`barrier_binding` 会把 resourceName 改成短别名，测试却拿改名后的值再跑 donor 校验；已在测试里还原为 `Cube` 再校验，导出逻辑未改。
+- Portal 13 门预算（portal.rs/objects.rs）代码与单测已在，逻辑复核无误；**仍未做控制数量的实机启动验证**，活动地图未改动。
+- 编辑器接线：
+  - `PrimitiveKind::Barrier`（橙色棱边轮廓）/`Light`（黄色小球），缩略图缓存扩到 9；BUILTINS 加“空气墙”“点光源”（基础分类）。
+  - 修复：场景里存在 Barrier/Light 时 `refresh` 会 `primitive_kind(..).unwrap()` panic。
+  - 空气墙：放置时朝向相机、默认 4×3×0.25；进入碰撞（rebuild_collision + collision_nodes_changed）；仅编辑模式绘制，浏览/行走模式隐藏。
+  - 点光：`Placement::lights()` 每帧传给 `light_tiles.update_with_lights` 与 `imported_assets.set_lights`（无灯时传空，删除即清除）；放置时抬高 1.5 m。
+  - 新 [placement_light.rs](../crates/sky-editor/src/placement_light.rs)：检查器“点光源”面板，颜色（sRGB 取色→线性存储）/强度 0–100/范围 0.1–100 m，change 事件一次一步撤销。
+- 浏览器实测（CandleSpace，dev 服务器）：两种素材缩略图正常；放置后存档 V9；红色强度 40 的点光把周围场景明显染红；退出编辑后轮廓和灯标隐藏、光照保留；撤销逐字段回退。测试节点已撤销清空。
+- 注意：本机 bash 里 `python` 是 Windows 商店占位程序，会静默不执行脚本，需用 `py`。
+- 已构建 [SkyEditor-WallLight.exe](../dist/SkyEditor-WallLight.exe)（普通 release 构建，11,201,536 字节，SHA-256 `BDDA61E50D9C1B92C12B99B0584275CC7526B962E55C68CA33CDFD87DC8565E5`），未经 build_hardened.ps1 加固，未做桌面启动冒烟；旧 EXE 均保留。
+- 未做：空气墙行走碰撞人工验收、复制/重载回归、独立命名 EXE 构建发布、对象池 13 门实机验证。
+
+## 2026-11-24 19:02 暂停交接（用户额度不足）
+
+**本轮暂停，不再启动构建或游戏测试。没有发布空气墙／打光或对象池修复版。当前工作区是未完成、未编译验收的开发状态，不要把上一轮 StairsFix 的测试成绩用于本轮。**
+
+### 新崩溃：当前证据与现场
+
+- 已读取这次真正新鲜的 Steam `Sky.log`：最后写入 2026-11-24 18:47:00，日志 273 加载 CandleSpace，275 报 `[E] m_count < kCapacity, ObjectPool exceeded maximum capacity: 13`。没有发现新的 Mesh 注册失败。这次和昨天 CShrineCivilian_01 缺 Mesh 定义不是同一报错。
+- 活动 CandleSpace 备份最后写入 18:46:21：`%LOCALAPPDATA%/SkyEditor/steam-patch-map-a9dbe38e336d0d868d678b3b0b6cbe9a691a6ef4c73d0f763b0f227b8b3b1b2b.zip`。清单为 34 个新增对象、827 个 clayStamps、106 个 terrainStamps、0 动画；4 个原有材质/骨骼不支持项被列入遗漏。新内容是用户重新应用的地图，不应回滚到昨晚或 18:08 的测试快照。
+- `wall-light-export` 使用原生解析器只读比较此 ZIP 的 `backup/` 和 `patch/` 对象，确认完整 EOF：LevelMesh 696→725（+29），Portal 10→15（+5），其他 type 计数未变。新增传送门使总数 15，与日志中的 13 上限强相关，是当前最强嫌疑；**尚未以控制数量的游戏启动试验证明 13 的准确含义/边界，不声称已完成根因实机验收。**
+- 当前原始崩溃补丁完整复制到 [active-before-repair.zip](../target/crash-pool-20261124/active-before-repair.zip)，原始启动日志仅本地保存（含私人游戏信息），[manifest.json](../target/crash-pool-20261124/manifest.json) 可读。本轮没有改写 Steam 安装或活动地图，仍保留用户刚应用的补丁；所以当前崩溃不会因为源码已修改就自动消失。
+- root 的辅助 Python 脚本 [inspect_pool.py](../target/inspect_pool.py) 最初错误使用 ZIP 的 original/ 前缀（实际是 backup/）；改正后仍因 TGCL 解码错位抛 UnicodeDecodeError，未输出可信对象差异报告。不要使用该脚本作为验证依据；接续应使用项目 Rust Tgcl 解析器/已有代理结果。该诊断过程没有写游戏文件，后台任务均已结束。
+
+### 对象池拦截：已落盘但未验收
+
+- [portal.rs](../crates/sky-desktop/src/steam_patch/portal.rs) 增加 `STEAM_PORTAL_BUDGET=13` 与 `check_budget(platform,current)`；这是此次日志和计数提出的**待验证保守预算**，不是已逆向确认的全版本引擎常量。仅 Steam 生效，不把它假定为 Android 上限。
+- [objects.rs](../crates/sky-desktop/src/steam_patch/objects.rs) 增加 `portal_count=tgcl.objects_of("Portal").count()`，包含禁用原版门（对象分配发生在启用判断前）；每次 Portal 绑定前校验，成功 append 后递增。达到预算的额外门进入已有明确 omission/确认流程，不移除编辑器节点，其他可用编辑保留。
+- 当前这份原版 10 门 + 新增 5 门在此候选策略下应保留最多 3 个新增门、另外 2 门提示不写；**还没有跑新测试、编译或实际生成并应用这个候选修复补丁**。需要添加 exact-count/多门累计/禁用原门计数测试，确保不是每次只检查原版数。
+- 下一步若现场验证：先闭游戏、核对当前活动备份 SHA；以当前用户补丁为基线，只减超量 Portal，保留 29 个新网格和 827/106 笔地形编辑及资源脚本；安全事务写入并检查新日志，必要时恢复本轮 active-before-repair 快照。不能盲删所有门或重置用户地图。若 13 总门仍失败，需要继续查池类型与真实容量，不能把猜测写成已修复。
+
+### 空气墙／打光：两位代理已交付，root 接线未完成
+
+- core 已落盘 V9、PropKind::Barrier / Light、PropNode.light 和 PointLight（linear RGB、intensity 0–100、radius 0.1–100m、默认 white/1/8m，最多 64 编辑灯），并加往返/原子拒绝/预算测试。**未执行新测试，编辑器 enum 匹配与 UI 仍未补齐。**
+- task-15 / `placed-light-preview` 已完成且停止写，仅 [light_tiles.rs](../crates/sky-render/src/light_tiles.rs) 和 [import_assets.rs](../crates/sky-editor/src/import_assets.rs)：`EditorLight { position,color,intensity,radius }`；`LightTiles::update_with_lights(gl,cam,flames,&lights)` 保留旧 update，native PR/CS falloff 和参数缓存，蜡烛/点光共用每 tile 最近 16 灯；`ImportedAssets::set_lights(&lights)` 每个模型中心取最近 8 灯，上传 uniform，叠加真实 GGX 漫反射/镜面 BRDF，ghost 不受影响。root 尚未逐帧调用这些接口（删除灯也需传 []），没有新增阴影。代理添加 pure tests，但按分工未运行 cargo/GPU 验证。
+- task-16 / `wall-light-export` 已完成且停止写，仅 objects.rs 和新 [wall_light.rs](../crates/sky-desktop/src/steam_patch/wall_light.rs)、[wall_light_tests.rs](../crates/sky-desktop/src/steam_patch/wall_light_tests.rs)：Barrier 复用原版启用的隐藏碰撞 Cube #5296/#7314，验证 registerCollision、9 项处理字段和 Steam 原资源 SHA、完整短 Mesh alias、底部中心 Y=0..1 规范化；保留 render=false/collision=true/enabled=true/passthrough=false/baked=false，不新增安装清单文件，不影响精确 stairs 的碰撞条件。
+- Light 原生导出明确 omission。代理扫 Steam、Android 各 176 份 TGCL，各 105 份出现 PointLight，全部唯一 schema 为 transform:Pod64，没有可直接映射的 color/intensity/radius；其他带颜色 Light 类型有任务/收集/跟随 Ref 语义，不能冒充普通灯。仅编辑器打光已实现 renderer 草稿，**不能宣称游戏内可调灯光导出完成**。
+- 原生代理交付 3 pure + Steam/Android 各 1 readonly fixture，尚未运行。Steam exact filter `native_steam_barrier_and_light_policy_round_trip` 使用 SKY_TEST_STEAM_ASSETS；Android exact filter 使用 SKY_TEST_ANDROID_NATIVE_ASSETS（归一化 initial/Data 资源树）。不要 broad --include-ignored 把旧诊断或设备测试一起跑。
+- root 尚未完成：placement builtins/新类型匹配、Barrier 碰撞重建与普通模式隐藏、可选择轮廓/光标和缩略图、点光颜色/强度/范围滑块与存档/撤销/复制、viewport 调用 renderer API、完整 WebGL/行走/导出回归。此前只读代码查看的目标点为 placement.rs primitive_kind/refresh/rebuild_collision/collision_nodes_changed/place_node/node_center/BUILTINS；edit_primitives.rs KINDS/draw/geometry；edit_thumbnails.rs builtin 与固定长度缓存；viewport.rs light_tiles.update。这些接口仍需同步。
+
+### 后续顺序
+
+1. 用户说继续后先读本节。当前优先处理 18:47 对象池崩溃及候选 13 门预算，保存本轮快照、添加测试，现场验证必须注明新日志时间和只改 Portal。
+2. 完成空气墙／点光 UI 与 renderer/root 接线，验证 V9 与旧 V8 默认、碰撞/隐藏、G/R/S、删除/撤销/复制/重载、真实光照。没有证据的原生灯光继续明确限制。
+3. 完整构建与测试通过后独立命名发布，保留所有旧 EXE。当前唯一最近已发布、已测的是 StairsFix，不是本轮修复版。原项目和大量历史 dirty 改动均需保留。
+
+## 2026-11-24 18:47 空气墙、点光源进度与新崩溃待查
+
+### 已发布及现场状态
+
+- 上一轮发布 [SkyEditor-StairsFix.exe](../dist/SkyEditor-StairsFix.exe)，62,406,144 字节，SHA-256 `A3B009133B6AC26C68A277417E43B2369BF3712B19675D72C05F05D8C5FB39CC`。包含 CShrineCivilian_01 裸 Mesh 注册修复、旧 stairs 字段兼容及精确原生碰撞 donor 校验。189 项标准测试、5 项真实原资源回归通过，Steam 18:08:56 的新日志确认进入 CandleSpace 并收到 EnterGame；人工走楼梯及动态碰撞未验收。
+- 18:08 测试是在用户现有地图上追加一件楼梯，之后已经哈希事务恢复测试前用户补丁。原始安装清单、网格、贴图没有改写。保留 [测试前补丁快照](../target/crash-shrine/stairs-runtime-20261124.zip)，临时安装写入测试代码和 hook 已删除。原始游戏日志有账户/服务器信息，不作为公开交付文件。
+- 用户 18:47 再次报告当前崩溃。本节写入时尚未读取这次最新日志，因此不能判断是否同一 Mesh 注册问题、碰撞、地形、其他资源或退出 Renderer 错误。下一步检查日志新鲜度、活动 ZIP 清单和实际安装文件，再决定修复；不盲目回滚用户重新应用的地图。
+
+### 空气墙 / 点光源：未发布、进行中
+
+- 用户要求放置空气墙和打光。预期空气墙在编辑模式可见轮廓、可选和 G/R/S 变换，普通浏览/行走模式不可见，但参与碰撞；点光源需可调颜色、强度、范围并真正照到支持的材质，而不只是图标。
+- [core 场景数据](../crates/sky-core/src/scene_edits.rs) 已落盘：新增 PropKind::Barrier / Light、PropNode.light、PointLight（线性 RGB、intensity 0–100、radius 0.1–100 米、默认白色/1/8 米）；新增内容升级 V9，旧场景保持原默认；最多 64 个编辑灯。错误数据的原子拒绝与存档往返测试已添加，但本轮尚未执行。一次更新脚本匹配到两个验证函数，assert 提前中止且未写源码；改为精确 PropNode 函数后成功。
+- 编辑器/UI/碰撞/选择/缩略图/普通模式隐藏逻辑尚未接完；新增 enum 的全链路匹配还未完成。当前工作区不能当作已经编译通过的新版，更不能用上一轮测试结果冒充这轮结果。尚未发布任何空气墙或打光 EXE，也未将这些新对象写入游戏。
+- `placed-light-preview` 仅负责 [light_tiles.rs](../crates/sky-render/src/light_tiles.rs) 与 [import_assets.rs](../crates/sky-editor/src/import_assets.rs)，共享任务 task-15：复用 candle 的原版 tile 灯光纹理，计划 update_with_lights 与 imported_assets.set_lights；缓存包含点光数据、保留 tile 光数量预算；导入模型 PBR 也接灯光。文件修改/测试尚未集成完成。
+- `wall-light-export` 仅负责 [objects.rs](../crates/sky-desktop/src/steam_patch/objects.rs) 与新导出子模块/测试，共享任务 task-16，不写编辑器或渲染器，也不运行 Cargo/改游戏。已读到 CandleSpace 原始 Cube #5296/#7314：enabled=true、render=false、collision=true、passthrough=false、无 refs，可作为隐藏碰撞 donor 候选；待验证和实现原几何到编辑器底部 Y=0..1 的尺寸规范化。
+- 原始 CandleSpace PointLight 目前只观察到 transform:Pod64，没有可直接填写的颜色/强度/半径字段；不能把原对象 scale 20/3/1/.5 擅自当半径或强度。完整打光目前按编辑器预览实现；原生灯光参数映射若没有证据，必须明确不支持/列入遗漏，而不生造字段或声称游戏里可调。
+- 两个代理修改范围互不重叠；主代理负责 core、placement、viewport、edit_primitives、UI、测试和发布。已有大量未提交历史改动必须保留。所有正式写入仍须经过现有备份/hash/闭游戏门槛。
+
+### 接续顺序及验证门槛
+
+1. 先查用户刚报告的新崩溃，保存当前补丁/日志证据，确认日志时间和具体断言；若需改写活动地图，先做可恢复快照，避免覆盖新编辑。
+2. 再完成空气墙碰撞和编辑可视化、点光控制和渲染接线，跑新 V9/撤销/复制/重载、实际 WebGL 光照及空气墙行走碰撞测试。
+3. 原生输出只允许经过原始 schema/donor/清单验证的空气墙，灯光映射未知继续明确限制。任何现场启动测试结束后恢复测试前用户地图、移除写入诊断 hook。
+4. 最终重新运行标准/真实资源测试、构建和独立命名发布，更新本节；当前只有上一轮 StairsFix 已验证，新空气墙/打光仍未完成。
+
+## 2026-11-24 接续：遇境启动修复与 stairs
+
+### 昨晚已完成（2026-11-23）
+
+- 新鲜 `Sky.log:275–276` 报 `Unable to find resource definition for Mesh "CShrineCivilian_01"`，随后遇境 `Resources.lua` 加载失败。活动补丁有 4 个对象和 36 笔粘土；并非这次平滑地形算法断言。
+- 修复导出器最终 Steam 资源脚本：没有本地完整 Mesh 定义的裸 `resourceref`，必须从原始 MeshDefs 找到唯一定义并验证安装清单中的文件大小/SHA-1，然后输出完整定义。保留合法原名及 source/processing；未知/冲突定义拒绝，跨地图短别名仍保留。
+- 使用现有哈希校验及备份事务，仅修复活动遇境 `Resources.lua`；对象 BIN 和 BstBaked 地形字节原样保留。修复前完整活动备份保存到 `target/crash-shrine/pre-repair-backup.zip`，原始崩溃日志保存到 `target/crash-shrine/startup-before.log`。首次诊断测试因 Cargo 工作目录导致快照路径错误而失败，未写游戏；改为工作区绝对路径后成功。
+- Steam 正式入口再次启动：新日志 `273` 加载 CandleSpace、`298` local init、`607–608` 连接并收到 EnterGame，证明用户当前地图可以加载入场。退出 `Game::Terminate()` 后仍有 Renderer 内存清理错误（日志 `707–709`），不声称完整生命周期无错误。
+- 实际 stairs 键为 `meshes/data/meshes/bin/ap24houseinterior_stairs.mesh`，被跳过理由是 `different LevelMesh schema`。donor 缺目标的 `frustrumCulling`、`lodPercents`；新增已知字段的类型校验及原版默认投影，shaderParams 仍按字段名/类型投影，其他未知差异不放开。
+- 原生楼梯网格与 WoodBase / WoodBaseSh / PropRampAntiqueTint 材质保留，不生成新 Steam 网格或贴图。真实只读 stairs + CShrine + Cube 回读测试通过，默认桌面 47 项测试通过；未发布包含此修复的新 EXE。
+- 临时写入诊断模块的 install hook 昨晚已移除，`crash_resource_test.rs` 文件于 2026-11-24 接续时删除。启动确认后未再次改写游戏文件。
+
+### 今天完成（2026-11-24）
+
+- 精确 stairs 绑定现在选用 Night_ValleyHouse #1705 的原生碰撞 donor；验证原 MeshDefs 的 registerCollision=true、9 项处理字段显式 false、法线保留、对象静态启用且无外部 collider 引用。仅 Steam 的这个精确资产保留 collision=true，输出 baked=false；其他资产和 Android 不泛开碰撞。
+- 真正的 stairs + CShrine + Cube 回读通过，保留原始几何与材质，并验证错误 donor、关闭注册、剥离法线或增加未知 Ref 会拒绝。原版源文件未变。此前已有 boat / door / table / image 的四项真实资源回归也通过。
+- 全工作区 189 项标准测试通过；删除临时诊断 hook 后再跑桌面 47 项通过，35 项需专用资源或设备的测试默认跳过。
+- 在测试前用户地图上追加一件 native stairs（不新增网格／贴图文件），通过 Steam 正式入口于 18:08:56 启动。新日志 273 加载 CandleSpace、298 local init、609–610 连接并收到 EnterGame；没有启动阶段错误。此项验证加载和碰撞数据不阻断启动，不冒充人工踩楼梯或动态动画碰撞验收。
+- 测试前用户补丁快照为 [stairs-runtime-20261124.zip](../target/crash-shrine/stairs-runtime-20261124.zip)。验证后经哈希事务恢复原用户地图，测试楼梯已移除；临时 stairs_runtime_test.rs 与 install hook 均已删除。原始安装清单、网格与贴图不改写。
+- 已构建发布 [SkyEditor-StairsFix.exe](../dist/SkyEditor-StairsFix.exe)，保留之前的 EXE。昨天的 Mesh 注册崩溃修复与本次 stairs 支持均已包含。
+
+### 仍未验证
+
+- 游戏内人工行走楼梯、逐件材质外观、动态动画碰撞尚未验收。退出 Renderer 内存清理错误独立保留为待查项。
+
+## 2026-11-23 地面形态与平滑
+
+- 地面添加支持圆丘、台地、山脊和沙丘四种几何预设；半径、高度、距离仍独立控制，沿用当前地图的原版地面材质。沙丘是形状预设，不会凭空载入其他地图的沙地材质。
+- 地形模式增加「平滑」，使用力度控制，对原版网格相邻顶点的高度进行局部平滑，按已保存笔触顺序重放。不会增加原版网格密度，也不是抹平到同一高度。新增粘土地面暂不受这个原地形平滑笔刷影响。
+- 存档升级为 V8，旧存档缺少形态和平滑字段时仍采用圆丘、无平滑。预览和原生导出复用同一几何计算。
+- 原版地表不是独立可直接放置的“地面类”：LVL0 网格顶点带材质索引／混合权重，地图 Lua 提供对应材质。已读取地图含 Sand、Grass、GrassMoss、Cliff、Snow、Glacier 等；索引值有地图差异，不能把一个数字当全局材质。
+
+## 2026-11-23 区域面板与地面笔刷
+
+- 普通模式的「区域」和渲染状态共用纵向布局。编辑模式复用同一个区域面板，放在磨砂检查器内，保留当前显示和展开状态。新增悬浮控件应复用无边框磨砂样式和现有布局，避免用独立坐标叠放。
+- 新增传送门在编辑器里自动使用发亮的门框和半透明门面。原生导出使用已有的 PortalWhite 材质绑定。
+- 地面笔刷独立调节半径和高度／深度。半径最低 0.25 米，抬高、压低及粘土笔触的幅度为 0.1–8 米，抹平仍使用力度。地形雕刻的细节受原网格密度影响。
+
+## 2026-11-21 原版编辑导入与 Steam 补丁扩展
+
+- 原版模型编辑复用静态碰撞网格，仅重建存在覆盖的模型碰撞。编辑器和渲染器共 80 项测试通过。浏览器验证了原版覆盖存档导入、撤销和原版编辑单独导出。
+- 补丁支持原版静态模型变换与隐藏，以及原版地形变换、删除和复制。用本机只读数据验证了模型记录和地形回读。Steam 客户端新增组件不显示的原因仍未确认。
+- Windows EXE 已构建，输出 dist/SkyEditor-OriginalMapPatch.exe。
+
+## 2026-11-21 组件材质与地图补丁
+
+- 保存了组件的场景打开时自动查找素材材质。识别 CopyFrameDelay 模型后缀并恢复 ChamAlpha 神龛符号的原版红色。松树使用同系列树冠的叶片图集，神龛顶部用石材近似，平民神龛仍缺少确切材质。
+- 编辑器视口用两份遇境存档共 9 种模型回归。WebGL 记录确认 7 种绑定有效贴图，神龛符号绑定原版红色，平民神龛仍为默认灰色。资产、编辑器、桌面共 42 项测试通过。
+- 最新遇境补丁离线导出 82/83 个非云对象、51 个云节点、121 个粘土笔触。补丁保留帐篷和冥想台的贴图参数，并附带地图资源注册。晨岛门因跨资源包被跳过，旧存档的三盏神龛灯也仍有该限制。隔离副本应用三份补丁文件后可逐字节还原，Steam 游戏内画面尚未验证。
+- 发布 dist/SkyEditor-ComponentMaterials.exe，保留导入运行时。
+
+## 2026-11-21 原版选择、场景编辑与背景音乐
+
+- 修复编辑选择工具提前吞掉原组件点击：统一比较新增节点、原模型精确 LOD0 三角形与原地形三角形的最近交点，拾取不依赖异步遮挡缓存；原模型包围盒空白处可穿透选择。骨骼姿态、着色器位移及纹理逐像素透明尚未参与 CPU 拾取。
+- 项目 V4 以稳定原实例/地形区块索引保存非破坏覆盖，支持原组件移动/旋转/缩放/删除与地形移动/缩放/删除、原地形雕刻；撤销、重载、模型/地形渲染和碰撞同步。地形块拆分共享顶点、保护材质/烘焙信息，草花跟随支撑地形；植被支撑使用 2 米稀疏空间索引避免删除地形卡死。
+- 修复变换输入 step 与三位小数不一致导致合法数值无法提交。原版覆盖当前保存于编辑器项目，不支持写入 Steam 补丁，导出时明确拒绝，避免静默遗漏；游戏安装资源未修改。
+- Windows Steam 地图接入本机游戏 FMOD bank 背景音乐，支持暂停、静音、音量、偏好保存、切图和退出释放；不分发游戏音频/DLL。遇境使用游戏内 nincandlespace 原版变体，非完整剧情音乐触发模拟，浏览器/旧移动包尚未接入。
+- 验证：core 9、render 52、editor 25、desktop 12 测试通过，默认另 8 项资源测试跳过；单独运行真实 Steam 音频测试通过，遇境输出峰值 0.17063329、静音/暂停 0、雨林 0.036441736；音乐控件 3 项测试通过。
+- 最终 WASM 构建通过。真实鼠标原组件/地形选择、数值移动、删除/撤销、保存重载与原地形雕刻回归通过；编辑光影、地形/云/草花连续放置、重载行走和墙后遮挡回归通过，无着色器错误。墙后剔除正面仍为 1718→1070 次绘制，未就绪结果保持完整绘制。
+- 发布产物：dist/SkyEditor-SourceEditMusic.exe，保留内置导入运行时。
+
+## 2026-11-21 原地形覆盖渲染
+
+- source_edits 按原 TerrainData chunk 索引提供非破坏移动、旋转、缩放、删除和双面精确三角形射线选择；每 chunk 私有化顶点，删除移除索引，保护跨块共享边界。源字节和原 ID 保留，撤销后重新从源生成。
+- 精确保留原 material.indices 三角形归属，独立变换每材质法线，保留法线 w、材料及烘焙通道。先应用块世界变换，再应用世界坐标雕刻；官方深度、材质及云绘制统一上传最终拓扑。
+- 原草花根部从源三角形匹配并在最终地形上进行重心插值，删除对应根部并重建 tile 边界；花朵法线跟随最终地形，烘焙照明字节保留。原版 GrassBlade 着色器保持草叶竖直。
+- renderer CPU 回归覆盖共享顶点隔离、移动后拾取、删除/恢复、碰撞索引、材质分区、非均匀缩放法线以及移动后雕刻和植被跟随。cargo test -p sky-render --lib 共 51 项通过（含新增 3 项）；实际行走碰撞和 GPU 浏览器验证由集成验证补充。
+
+## 2026-11-21 墙后遮挡剔除
+
+- 新增 WebGL2 ANY_SAMPLES_PASSED_CONSERVATIVE 异步深度查询；包围盒只测试、不写颜色或深度，使用实际不透明表面作为遮挡源。静态不透明批次近到远提交，在目标自身绘制前查询；每帧最多发起 64 个查询，不同步等待 GPU。
+- 查询结果兼容 WebGL 布尔与数值 0/1。精确相机矩阵、画布大小、图层过滤、资源及地形编辑变化使缓存失效；未知或未完成结果正常绘制，近裁剪面相交/无效边界保守保留。编辑放置期间每帧失效，防止预览地形造成旧遮挡。
+- 隐藏静态批次停止模型绘制和材质提交；刚体运动保留便宜的 CPU 轨迹/边界计算以检测重新露出，隐藏时跳过矩阵 GPU 上传。骨骼、朝向相机及无法证明变形范围的特效仍保守更新；碰撞、传送与其他场景逻辑不因遮挡停止。未实现所有地形分块或骨骼角色的墙后暂停。
+- 同视角强制全部可见/真实查询对照：MainStreet 正面 HUD 1718→1070 次绘制（约减少 38%），矩阵 bufferSubData 1→0 次/帧；右侧 41→39，其余两个方向保持不变。四方向裁去 UI 后像素 MAE 小于 0.001/255，差值大于 8 的像素比例为 0；没有人工目视检查。GPU 结果未就绪测试确认不读取结果且恢复完整绘制，无着色器/运行错误。
+- 本机带统计 profiler 对照：出生点 HUD 72→126 FPS，CPU 11.7→7.7 ms；帧中位数 9.54→9.495 ms、P95 19.085→14.275 ms，HUD 波动较大，不保证用户机器达到相同帧率。
+- 验证：render 46、editor 25 单元测试通过；最终 WASM 构建、遮挡/转向/未就绪回退、编辑光影、地形/云连续放置、保存/撤销/重载/行走回归通过。rustfmt 未安装，未自动格式化既有源码。记录 target/occlusion-final/report.json、target/mainstreet-occlusion-after.json；产物 dist/SkyEditor-WallOcclusion.exe，保留内置导入运行时，Steam 资源未修改。
+
+## 2026-11-21 云巢原场景整帧性能
+
+- 对未编辑 MainStreet 原场景做 1440×1000 同相机对照，定位主要瓶颈为 CPU/驱动提交：旧版每帧约 1,801 次 bufferData；静态模型按 shader/instance 缓存对象常量后约 116 次，变换、材质或 halo 朝向变化仍实时失效。材质成员长度只在创建时计算，场景释放时清理缓存。
+- 官方地形深度及材质通道增加连续 256 三角形块的视锥筛选，合并相邻索引范围；节省不足 20% 或碎片超过 8 段时整批提交，避免剔除反而增加调用。地形编辑同步刷新边界；CloudShMesh 顶点位移保守保留完整绘制。静态透明物体逐实例剔除，动画、骨骼和相机相关特效保守保留。未实现墙后遮挡剔除。
+- 静止相机与蜡烛数据复用两张光照 tile 纹理；删除植被和火焰通道中已知 GL 状态的同步查询。自动曝光保持 64×64 测量和原适应曲线，每四帧非阻塞检查并回读一次，减少 GPU/CPU 同步。
+- 本机带统计与 CPU profiler 的浏览器对照：旧版出生点 42 FPS、帧时间中位数 23.80 ms；优化版两次 HUD 读数 95/71 FPS，中位数分别 9.525/9.570 ms（约下降 60%，HUD 与系统负载存在波动）。反向视角 39→32 次绘制、222,526→22,864 三角形。未承诺用户机器必达特定 FPS；出生点仍有约 1,700 次绘制和 WebGL 曝光回读成本。
+- 验证：core 8、render 44、editor 25、desktop 10 项测试通过（另 7 项桌面资源测试跳过）；最终编辑光影、地形拖刷、云、草花、保存冲突、撤销、重载、行走回归通过。地形上传测试由写死旧资源顶点数改为识别实际 36 字节布局的地形 VBO。五方向固定时间像素差异与旧版重复采集控制组一致，未发现大面积漏绘；未进行人工截图目视验证。资源日志只有预期可选 __imports.json 与 favicon 404，无运行异常或着色器错误。
+- 产物：dist/SkyEditor-CloudNestOptimized.exe，保留编辑光影和内置导入运行时；原版 Steam 资源未修改。性能记录：target/mainstreet-before.json、target/mainstreet-after.json、target/mainstreet-final.json；五方向像素对照：target/mainstreet-image-comparison-final.json。
+
+## 2026-11-21 编辑光影与连续放置性能
+
+- 编辑模式恢复场景原有光影，按用户设置启用阴影、AO、烘焙光照、材质、雾和后处理；绘制时仍禁用多采样运动模糊，避免交互帧重复渲染。
+- 地形鼠标预览按场景版本及笔触参数缓存 CPU 网格，GPU 缓冲和 VAO 按网格身份复用；笔刷缩略图的草地来源只在场景切换时扫描。
+- 地形增量缓存保留未变化的独立连通块，新增远处笔触只提取新块；缓存键包含烘焙光照和材质输入，切割、回填、合并、拆分和原始输入变化均核对与完整重建结果一致。32 个独立旧块追加 1 块的测试确认仅提取 1 块、复用 32 块。
+- 云按规范化笔触键复用已有体积纹理，以包围盒扫描线分组替代稀疏场景的全量两两搜索；最终全分辨率步进限制在屏幕投影范围，近裁剪面相交时保守回退。
+- 碰撞按实际参与碰撞的方块和地形副本变化失效；仅新增、移动云或植被时不再重建所有地形副本碰撞。地形雕刻和粘土变化仍更新地表版本与相应碰撞层。
+- 验证：core 8、render 34、editor 25、desktop 10 项单元测试通过（desktop 另有 7 项资源测试忽略）；最终 WASM 和 Windows release 构建通过。浏览器完整编辑工作流、保存、撤销、重载及行走回归通过，编辑光影开关与原设置一致，无着色器错误；静止预览新增 GPU 缓冲/VAO 均为 0，静止云体积纹理不重复上传。
+- 产物：`dist/SkyEditor-LitEditOptimized.exe`，保留内置导入运行时。未取得用户原场景同视角前后 FPS 对照；大量互相重叠笔触的单一连通块仍需重提取，云分组最坏情况仍可能两两相交。
+
+## 2026-11-21 保存反馈与原版笔刷预览
+
+- 编辑操作显示保存中、已保存或失败提示；实际写入本地存档成功后才提示已保存。保存冲突和容量等错误保留提示，不覆盖其他窗口的新存档。
+- Steam 补丁导出、应用、更新和还原显示实际工作阶段，完成或失败后解除按钮锁定；未知总量使用不定进度，不模拟百分比。
+- 编辑模式的云、圆形草地、草丛、花朵改为四张预览卡。云缩略图和鼠标预览读取原版体积云数据，使用 CloudFluffy 实际渲染。圆形草地复用地图 GEO0 草地材质、纹理和烘焙输入，通过 TerrainDepth/GrassSh 绘制；新笔触为低矮圆形草地，支持连续拖刷、雕刻、撤销和保存。缺少可用原版材质时明确提示。旧粘土存档保留原有外观。
+- 真实 Steam 资源浏览器回归通过四类缩略图、保存成功及冲突、不定进度、圆形草地、云、草花、取消、撤销、重载和传送；core/render 共 35 项测试通过，桌面 10 项通过、7 项本地资源测试默认跳过。WASM 与 Windows release 构建通过。本轮未修改 Steam 安装目录，未进行游戏内视觉验证。
+- 新圆形草地的实际浏览器存档通过原生 BIN 烘焙回读：7 笔新增 40 个地形区块、6,440 顶点、9,996 三角形，材质区域及原版附加数据检查通过，仅在内存中生成，未写入 Steam。
+- 发布：`dist/SkyEditor-BrushFeedbackPreview.exe`。截图：`target/brush-feedback-workspace.png`、`target/brush-feedback-workspace-cloud.png`、`target/brush-feedback-workspace-clay.png`。
+
+## 2026-11-21 同地图 Steam 补丁直接更新
+
+- 同一地图再次点击「应用到 Steam」可直接更新，无需手动先还原。始终从首次原版备份重新生成，清除新版场景中已删除的旧修改；清空场景后应用可清除旧补丁内容。其他地图的补丁保持独立。
+- 覆盖前校验当前文件和备份，先提交包含原件、上版哈希及新版哈希的备份，再替换关卡文件。写入失败自动恢复原版；中途退出后仍可识别更新前后文件并还原。外部修改或 Steam 更新导致哈希不匹配时拒绝覆盖。
+- 隔离文件回归覆盖连续三次更新、删除旧地形修改、保留首次原件、外部修改拦截及中断后恢复。桌面测试 9 项通过，7 项资源测试默认跳过。本轮未改动实际 Steam 关卡。
+
+## 2026-11-21 多地图 Steam 补丁共存
+
+- 云巢、遇境等不同地图可分别应用，按地图路径保存独立备份。「还原当前地图」只恢复正在打开的地图，其他地图的补丁继续生效；同一地图更新前仍需先还原该地图。
+- 兼容旧版 `steam-patch-active.zip`，无需先还原旧云巢补丁才能应用遇境。编辑器从各地图备份读取原版文件及文件大小，避免项目重复叠加和资源库指纹变化。
+- 隔离文件回归通过：旧版云巢备份和新版遇境备份共存、大小写路径识别、同时读取两张地图原版数据、独立还原并逐字节核对。桌面测试 8 项通过，7 项本地资源测试默认跳过。本轮未修改实际 Steam 关卡文件，也未新增游戏内画面验证。
+
+## 2026-11-21 云巢地形导出与笔刷上限
+
+- Steam 补丁导出按 LVL0 区段表读取偏移，支持云巢的非对齐布局，并原样保留 GEO0 的版本化附加记录。云巢原版资源通过高度、粘土和体积云的导出回读，保留 108,028 字节附加数据。遇境原项目的补丁和还原回归通过。
+- 移除高度与粘土笔刷各 256 笔的固定上限。存档往返和渲染回放验证到第 257 笔，保留项目存档容量和网格分块预算。
+
+## 2026-11-21 Steam 自助应用和还原
+
+- 桌面版的场景编辑底部可导出 ZIP，或确认后直接应用到已安装的 Steam 光遇。退出游戏后点击「还原 Steam 文件」即可恢复原件。备份保存在编辑器本地数据目录，应用和还原均核对哈希。补丁生效时，编辑器继续从备份读取原版关卡，项目存档继续叠加在原版上。
+- 当前遇境项目的合并补丁回读通过，包含 121 笔粘土、51 个云节点、48 处草、24 处花、2 个方块和 4 个树冠。5 件缺少兼容绑定或需要单独烘焙的摆件会在报告中列出。云层导出需要目标地图已有可用的体积云网格。
+- 当前遇境项目通过隔离安装测试。使用与桌面应用相同的文件写入和还原函数，把两个补丁文件写入原版资源副本，逐字节核对补丁，随后还原并逐字节核对原件。
+- 打包版在隔离配置中打开当前遇境项目，导出的场景 JSON 保留 134 个节点和 121 笔粘土。点击「还原 Steam 文件」后，桌面回调正确报告当前没有待还原的补丁。
+- 合并补丁实机试装期间，Steam 光遇日志记录 `Level load: CandleSpace` 和 `Recvd EnterGame`，窗口到第 131 秒仍有响应。退出后两份原版文件均恢复并通过 SHA-256 校验。日志见 `target/current-project-steam-candidate-104734/Sky.log`。窗口截图未捕获，游戏内画面和碰撞仍待验证。
+
+## 2026-11-21 连续体积云与粘土地形
+
+- 邻近的云朵笔触共用一个体积密度场。编辑器将密度写入原版稀疏体积格式，由本地 CloudFluffy 和细节纹理渲染。在遇境测试中，相邻的两笔共用一套渲染通道，远处第三笔单独绘制。
+
+- 遇境的本地 `BstBaked.meshes` 是分块烘焙的三角网格，GEO0 顶点记录含材质索引、混合权重和烘焙光照。地形笔刷生成新的连续网格，复用地图现有的材质及烘焙输入，通过原版地形通道渲染。
+- 场景编辑 → 地面 → 新增地形 · 铺土。按住左键连续铺土，可从地面延伸或用放置距离在空中起笔。雕刻新增地形 · 挖土可削掉已铺的体积，之后可重新铺上。松手保存并生成碰撞，Esc 取消，支持撤销和地图重置。
+- 原版遇境资源的浏览器回归验证了连续补点、挖土命中新增地形、重载与撤销。粘土保存在项目中。Steam 补丁导出会列出未导出的粘土笔触。
+
+## 2026-11-21 原版体积云、地形区块与地图重置
+
+- 云朵笔刷读取当前资源库的原版体积云数据，使用 `CloudFluffy` 渲染。当前地图缺少可用数据时，尝试读取同一资源库的暴风眼云数据。
+- 「地面 → 新增地形」取样当前地图的游戏地形区块，保留原版网格、材质权重、法线和烘焙光照。放置后的区块使用同一套变换生成绘制和碰撞。旧圆盘节点停止绘制。新增区块目前保存在项目中。
+- 「重置地图编辑」清除当前地图的地形笔触与自建节点，并恢复到加载时的地形。遇境浏览器回归对比了重置前后和撤销后的顶点数据。测试补丁曾作为 Steam 遇境的加载基线。恢复原件后，重新打开地图即可载入原版地形作为重置基线。
+
+## 2026-11-21 独立地形与地图编辑重置
+
+- 「地面 → 新增地形」按鼠标方向在镜头前创建独立的有碰撞地块，可以在没有原地表的位置放置。半径、放置距离和厚度可调，支持点击、拖放和选中后调整变换。地块保存到场景编辑存档，当前 Steam 补丁导出不包含这类独立地块。
+- 工作区底部的「重置地图编辑」确认后清空当前项目、当前地图的自建节点与地形笔触。可在离开地图前撤销。
+
+## 2026-11-21 地形与云朵笔刷
+
+- 场景编辑 → 地面：按住左键拖动可连续抬高、压低或抹平。半径控制范围，力度控制抬降幅度或抹平比例，默认力度为 0.2。抹平以这一划的起点地表高度为基准。
+- 地形工具切换到「选择并拖动」后，指向已刷过的区域可预览选中的笔触，按住左键可沿地面移动该笔触。拖动时实时预览，松开统一保存并更新碰撞，Esc 取消，Ctrl+Z 撤销上一划。旧笔触仍按原来的高度和坡度回放。
+- 云朵笔刷拖动时沿同一深度补齐采样。相邻笔迹共用体积密度并融合，仍可单独擦除，原版关卡云走原有渲染路径。WebGL2 实测相邻云体连通、分离云体保留间隙、前景可遮挡。遇境工作区回归验证了实时地形上传、拖刷、取消、移动、撤销和云笔刷绘制。
+
+## 2026-11-21 Steam 遇境补丁试用
+
+- 在游戏关闭时，将 `target/latest-home-auto-patch-final.zip` 中的 `Objects.level.bin` 和 `BstBaked.meshes` 安装到本机 Steam 版遇境（CandleSpace）。替换前备份了两份原件，安装后核对了两份补丁的 SHA-256。此包包含 172 笔地形修改、5 个神龛符号和 5 个树冠。
+- 补丁已留在 Steam 安装目录。用户从 Steam 启动后确认可以正常进入遇境，地形与摆件同时安装的版本通过了本次关卡加载实测。当前两份安装文件的哈希仍匹配补丁。10 个摆件已写入对象表，但 Steam 客户端是否实际绘制这些摆件仍未验证。另有 13 个摆件未导出。碰撞也待验证。
+- 恢复时先退出游戏，再从 `target/steam-home-trial-20261121-000347/` 取出两份 `.original` 备份，去掉备份后缀并覆盖遇境目录中的对应文件。也可以在 Steam 中验证游戏文件完整性。
+
+## 2026-11-20 一键导出 Steam 地图补丁
+
+- 在 Windows 桌面版打开 Steam 项目，进入场景编辑，点击「导出 Steam 补丁」并选择 ZIP 保存位置。编辑器在本地校验地图与资源库，自动烘焙地形，查找摆件材质并检查着色器要求的顶点属性。原有「导出 JSON」可继续用于交换场景存档。
+- ZIP 中的 `patch/` 保存生成文件，`backup/` 保存对应原件，`manifest.json` 记录文件 SHA-256 和跳过原因。导出通过只读方式访问 Steam 资源。
+- 用最新遇境存档验证，172 笔地形全部写入，23 个摆件中写入 10 个（5 个神龛符号、5 个树冠）。9 个神龛顶缺少已验证的材质绑定，1 个冥想坛和 3 个神龛灯缺少本关已验证的资源注册。补丁及备份通过回读和哈希核对。随后通过了上文记录的 Steam 遇境加载实测。
+
+## 2026-11-20 遇境导出 Steam 试跑
+
+- 从「遇境魔改?」提取 23 个摆件和 172 笔地形修改。SkyToolkit 生成的对象 BIN 通过 Rust 回读，追加 19 个摆件。冥想坛和 3 个神龛灯缺少已验证的遇境资源绑定。地形全部烘焙，回读的 30,838 个顶点与编辑器回放逐字节一致。
+- Steam 0.35.2.426499 原版对照进入遇境并生成角色。对象与地形一起替换时，客户端加载 CandleSpace 后报 `VertexLayout does not supply attribute Attr_Light0, required by shader MeshSh`，约 7 秒退出。保留原版对象、只替换地形时，日志确认加载遇境、生成角色并收到 EnterGame，窗口在试跑期间保持响应至第 61 秒。地形视觉和碰撞待验证。
+- 试跑后恢复了两份 Steam 原件，并校验 SHA-256 与试跑前一致。
+
+## 2026-11-20 项目管理器
+
+- Windows 启动进入铺满窗口的深色项目管理器。确认删除后，只清理选中项目及其本地存档，保留游戏资源和已导出的项目文件。项目可使用 Steam、转换新的 APK / IPA / ZIP，或复用已导入包体。双击最近项目恢复上次成功载入的地图，新项目优先打开遇境。
+- 项目列表和自动保存使用当前 WebView2 或浏览器的本地存储。节点编辑、传送目标覆盖和镜头轨道按项目隔离。`.skyproj` 可手动导出并导入为独立副本，包含这些存档和资源引用。跨设备恢复需要相匹配的资源库和旧包体导入标识。原有编辑器存档仍可从旧模式访问。
+- WebView2 实测 Steam 与已导入 iOS 包体新建、双击恢复、项目文件导出再导入、重启后保留最近项目。新包体转换使用已有导入器，预览包已内嵌运行时。本次没有重新转换各格式的包体。
+
+## 2026-11-20 原版去饱和雾合成预览
+
+- 编辑器读取关卡中自动启动的 `CameraDesaturationEffect`，在雾合成中选择 Steam 资源提供的 `FogUpsampleSaturationSpheres`。每帧提交最近的有效球体，最多 12 个。球体半径采用标记缩放长度，动态 Cham 参数暂用中性值。
+- Chrome 用 Steam 资源验证姆明山谷上传 12 个球体、Night_StoryBook 上传 11 个球体，两张图均执行该着色器且无链接错误。故事空间保持关卡原有配置。WASM 和桌面发行版构建通过。[Windows 预览版](../dist/SkyEditor-StoryPreview.exe)
+
+## 2026-11-20 故事空间原生相机效果逆向
+
+- 继续追踪首次进入与引导进度标志。`sub_140982CC0` 的一处调用把二者合成的布尔值传给 `sub_14097EBB0` 的第 13 个参数，下游将它写入传送门条目的 `Enabled`，并用于部分条目内容分支。另一处调用将该值传入较早的参数位置，现有反编译未完整恢复该位置的用途。已确认的 `Enabled` 字段与 `FogUpsampleArtbook` 的渲染状态分属不同对象。[进度标志](../target/story-native/f_140982cc0.c#L2370) · [传参](../target/story-native/f_140982cc0.c#L2864) · [写入 Enabled](../target/story-native/f_14097ebb0.c#L586)
+- 反查 `sub_140F1DAF0` 后定位到 `MicrodarknessBarn`。其 `Update` 检查 `global_nature_2026`，`OnLevelUnload` 调用清理函数。该函数内部有写入绘本开关 `1` 的分支，但 IDA 数据库中找到的两个直接调用点都执行 `xor r8d, r8d`，进入关闭分支。读 Steam 安装目录下 176 个 `Objects.level.bin` 搜索以 NUL 结尾的类型名，只有 `Prairie_Island` 命中 `MicrodarknessController`。`MainStreet_StorySpace` 未命中这项或两种相机效果类型。这里的字符串扫描用于交叉核对，实际对象类型以关卡解析为准。[控制器注册与回调](../target/story-native/f_140f23ae0.c#L855) · [更新条件](../target/story-native/f_140f1c790.c#L37) · [开关分支](../target/story-native/f_140f1daf0.c#L53)
+- `sub_14135AAB0` 和 `sub_14135AB10` 分别注册为 `kRenderArtBookEffectFn` 与 `kRenderSatSpheresEffectFn`，属于独立的 tweak 回调。绘本开关 `sub_141446260` 的其余静态调用点来自 `sub_1415130C0` 与 `sub_141513240`。当前未发现故事空间入口直接调用绘本开关。实际关卡解析证实故事空间与 WorldEmpty 均没有绘本、去饱和或 MicrodarknessController 实例，姆明山谷有 1 个去饱和实例。[汇编交叉引用与实例计数](../target/story-native/artbook-callers.md)[tweak 注册](../target/story-native/f_14135ce90.c#L724) · [绘本动作更新](../target/story-native/f_1415130c0.c#L87)
+
+- Steam Windows 客户端将绘本描边 `FogUpsampleArtbook` 和局部去饱和 `FogUpsampleSaturationSpheres` 注册为独立雾合成变体，由各自的渲染状态控制。去饱和动作逐帧处理关卡标记，筛选和排序后最多提交 12 个球体，并上传强度、反相与亮度权重。[原生变体注册](../target/story-native/u_satSphere.txt#L1488) · [球体更新](../target/story-native/f_141513410.c#L254)
+- `MainStreet_StorySpace` 和它引用的 `WorldEmpty` 都没有这两种相机效果对象，已检查的入场事件也没有显式开启它们。原生入口读取 `OnboardedInStorySpace` 和 `first_loaded_MainStreet_StorySpace`，当前证据未把这些进度标志连到任一渲染开关。姆明山谷 `Night_ValleyForest` 则有自动启动的 `CameraDesaturationEffect`。编辑器目前使用普通雾合成，尚未绑定这两种变体。以上结论来自静态检查，特定剧情入口的最终画面和切图时的效果状态仍待实机比对。[入口资源](../target/story-followup/entry-and-fog.md) · [原生入口分支](../target/story-native/f_140982cc0.c#L2370)
+
+## 2026-11-20 植被光照与故事空间复查
+
+- HugeMoon 的 #218 和 NightDesert 的 #1788、#3282 使用两种原版叶片着色器。两者都采样 `u_windPattern`。编辑器已请求原版 `Noise2Ch.ktx` 并用于草叶，模型采样器解析器缺少这项绑定，导致相应批次回退。两种原版程序均无 LOD0 烘焙光照顶点输入，且目前使用固定灰色环境探针。探针来源及其亮度影响待实机验证。[材质证据](../target/foliage-followup/findings.md)
+- Night_StoryBook 草叶的 GEO0 光照编码与当前 `GrassBlade-13f` 的顶点属性绑定相符。局部灯光 PR/CS 纹理目前使用黑色占位。原版 `GrassBladeNew` 的草叶分布和遮蔽差异仍待验证。
+- 扫描 116 个 Steam 关卡对象文件，找到六个引用 `MainStreet_StorySpace` 的地图。四条 `LevelLink` 的 `sharedObjects` 均为空，加载事件无显式相机特效调用。姆明山谷 `Night_ValleyForest` 配置了自动启动的去饱和效果，关卡引用 55 个标记，官方雾着色器最多接收 12 个球体。切图状态和球体选择规则仍待确认。[入口与雾变体证据](../target/story-followup/entry-and-fog.md)
+
+## 2026-11-20 原版植被材质与姆明场景排查
+
+- 恢复 `MeshFoliage*` 的原版材质绘制路径。Steam 的 `13f` 普通和发光叶片程序自带透明裁切。Chrome 在用户指定的四个机位检测到原版树叶程序实际绘制，无链接错误。烘焙光照继续走已有 LOD0 绑定。HugeMoon 与 NightDesert 机位附近核查的 DoB 灌木没有可匹配的烘焙数据，仍依赖编辑器默认光照输入，亮度尚未与原版实机对照。
+- Night_StoryBook 的草叶已经在调用原版 `GrassBlade`，并从 GEO0 地形采样烘焙光照。尚未确认缺失的草叶遮蔽通道。维持现有草地输入和曝光。
+- 原版关卡表将姆明山谷列为 `Night_ValleyForest`。这里和 `Night_StoryBook` 都有自动启动的 `CameraDesaturationEffect`，`MainStreet_StorySpace` 没有该效果对象。原版 `FogUpsampleSaturationSpheres` 最多接收 12 个球体，山谷数据引用 55 个标记。选取规则、缩放到半径的转换和边缘参数仍缺运行时证据，暂未接线。
+
+## 2026-11-20 原版雨滴材质与关卡水面
+
+- 降雨优先通过现有 SPIR-V 管线从 Steam 资源读取原版 `RainDrop` 着色器。该材质在顶点阶段采样环境立方贴图，雨线无需二维贴图。粒子发射仍由编辑器预览实现，复用关卡雨量、下落速度和自动启动标记。原版着色器缺失或无法绑定时用旧预览回退。屏幕挂水和溅水属于独立效果。
+- 读取关卡中启用了 `renderSurface` 的局部 `Water`，保留原始范围、海面设置和各水面的运动轨道。埋骨之地 RainMid 有 5 处启用的局部水面，另有 1 处在关卡中关闭。
+- Chrome WebGL2 记录确认 RainMid、RainForest、水试炼、风试炼使用 `RainDrop`，晨岛没有降雨。RainMid、RainForest、水试炼、晨岛提交了水面绘制，风试炼没有提交水面。RainMid 的 5 处水面均已提交，但 8 个测试机位的最终画面对照未确认可见水面。深度诊断指向地形遮挡，暂保留关卡原始高度。
+
+## 2026-11-20 场景设置与雨林降雨
+
+- 左侧图层面板提供自动传送、显示蜡烛和显示光翼，默认开启并保存到本地。右侧保留渲染设置。手动点选传送标记仍可用。普通浏览左栏移除放置物体与传送目的地，相关操作在编辑工作区中使用。
+- 从原版关卡的 SetRainParams 读取雨量、下落速度及自动启动标记。雨滴由编辑器自写的着色器生成，使用场景深度做遮挡。雨林中依赖剧情触发的降雨使用关卡自带的下雨预设。开启系统减少动态效果时只显示少量静止雨滴。
+- 47 项原生测试通过。Chrome 验证 RainForest 有动态雨滴，切到 Dawn 后清除，三个设置跨页面加载保留，编辑工作区和放置回归通过。WASM 和 Windows 发行版构建通过。旧预览程序正在运行，新版单独保存为 [SkyEditor-ScenePreview.exe](../dist/SkyEditor-ScenePreview.exe)。
+
+## 2026-11-20 实时放置预览与组件材质复查
+
+- 选中组件或基础形状后，鼠标在场景内实时显示蓝色半透明模型，复用实际放置的落点和变换。地形、植被、云和擦除工具显示实际笔刷范围。挖低时在原地面标出受影响区域。仅悬停不写入场景，离开画布或右键转动镜头时清除预览。
+- 对本机 Steam 资源库进行只读审计，116 张关卡解析无错误。1,219 个组件中，有贴图的从 893 增至 894，仅绑定原始底色的从 1 增至 12，尚无绑定的从 325 降至 313。蓝色秋千座使用 OutfitDefs 指定的 LandColTex。首页仍有 5 个帐篷只有已识别的碰撞网格引用和运行时模型类型，尚未确认原始材质。
+- 22 项原生单元测试通过，WASM 和 Windows 桌面发行版构建通过。Chrome 在遇境验证了 JarCrate 预览随鼠标移动、地形预览随半径变化、离开画布清除预览，以及悬停期间场景存档无变化。编辑工作区完整回归通过。[桌面预览版](../dist/SkyEditor-TitlePreview.exe)已更新。
+
+## 2026-11-20 资产库组件贴图
+
+- 首次打开编辑工作区时，工作线程只读扫描当前资源库的关卡对象，按完整网格路径补齐材质。已有贴图绑定优先，只有纯色绑定时可用关卡里的贴图替换。扫描完成后刷新缩略图和已放置模型。
+- Chrome 在 Steam 版遇境的「组件」分类搜索并放置 JarCrate，缩略图和场景模型均绑定 512×512 与 16×64 两张贴图。组件首页的截图对比含半透明面板背景，不能用于判定单项贴图覆盖。缺少可用材质绑定的网格仍会显示纯色。
+- 20 项单元测试通过。WASM 与桌面发行版构建通过，[桌面预览版](../dist/SkyEditor-TitlePreview.exe)已更新。
+
+## 2026-11-20 编辑器摆件贴图
+
+- 资源索引完成时读取当前资源库的 `PlaceableDefs.json`，让摆件缩略图和放置到场景后的模型共用默认贴图配置。同一网格有多个配置时使用第一组可解析的默认配置。缺少定义的资源仍可沿用从关卡对象读取的材质。
+- 19 项单元测试通过，WASM 和桌面发行版构建通过。Chrome 在 Steam 版 CandleSpace 验证了小木凳缩略图和放置模型，均绑定 512×512 与 32×64 两张贴图。[桌面预览版](../dist/SkyEditor-TitlePreview.exe)已更新。
+
+## 2026-11-20 纯黑菜单
+
+- 标题和选图改用纯黑背景，保留无边框卡片。标题入口不再查询或加载 TitleWater。
+- 后续关卡 BIN 导出沿用[遇境交接记录](home-handoff/README.md)中的候选文件与解析证据。原客户端实际载入仍待验证。
+
+## 2026-11-20 TitleWater 标题页与选图
+
+- 启动进入独立标题页，「开始旅程」打开地图列表，首次无已选资源时进入资源选择。地图页保留搜索、版本切换和原有导入入口，「返回标题」复用已加载的场景。样式见 [title.css](../web/title.css)。
+- 真实关卡来自本机已导入的 iOS LA 0.1.7 资源库，Chrome 和 WebView2 均加载成功。实测镜头为 (3.1, 3.6, 8.2)，yaw 173°、pitch −4°、roll 0°。关卡解析得到 146 个对象、7 个实例和 32,879 个地形顶点。
+- 本机 Steam 资源没有 TitleWater 关卡。切换 Steam 后显示静态标题背景与状态提示，可正常打开 116 张地图的列表。Chrome 实测搜索 CandleSpace、返回标题、首次选择资源、390×500 窗口无横向溢出，以及选图进入 CandleSpace。WebView2 实测旧版的 24 张地图、导入入口和返回标题焦点。
+- Release WASM、wasm-bindgen 和 Windows 桌面构建通过。单独保存 [标题预览 EXE](../dist/SkyEditor-TitlePreview.exe)，沿用本机资源库，原发布文件保留。截图见 [WebView2 标题页](../target/sky-title-webview2.png)。
+- 标题和选图使用无边框磨砂卡片与柔和阴影，移除装饰圆环、SVG 纹理和标语。WebView2 验证了磨砂、搜索、返回焦点及 390×500 和 320×390 窗口布局。截图见 [标题页](../target/sky-title-webview2.png) 和 [选图页](../target/sky-maps-webview2.png)。
+- 标题和选图使用无边框磨砂卡片与柔和阴影，移除装饰圆环、SVG 纹理和标语。WebView2 验证了磨砂、搜索、返回焦点及 390×500 和 320×390 窗口布局。截图见 [标题页](../target/sky-title-webview2.png) 和 [选图页](../target/sky-maps-webview2.png)。
+
+## 2026-11-19 TitleWater 游戏主菜单（暂停，尚未交付）
+
+- 用户要求美化版本与地图选择页，做成游戏主界面；背景使用 TitleWater，固定相机位置 (3.1, 3.6, 8.2)，face 173°，up/down -4°，roll 0°。节点功能由用户朋友负责。随后用户要求停止开发，先记录到文档。
+- UI 初稿已写入 [index.html](../web/index.html) 与 [style.css](../web/style.css)：标题、版本选择、搜索、导入入口、地图分区列表及深色透明覆盖层，保留原控件 ID。当前布局仍偏全宽地图列表，尚未做实机视觉验收。
+- [app.rs](../crates/sky-editor/src/app.rs) 新增 menu_scene、set_menu_canvas 和 reset_scene(menu: bool)，复用现有 WebGL canvas 与关卡加载器。菜单尝试从当前索引读取 TitleWater，把画布移入 menu-background；选地图时放回 viewport，并用 generation 取消过期加载。菜单镜头 yaw=173°、pitch=-4°，转换为弧度。
+- [viewport.rs](../crates/sky-editor/src/viewport.rs) 新增菜单渲染分支与输入隔离，菜单不更新编辑器相机 HUD / URL，不触发步行、摆放和传送；减少动态效果设置固定场景动画时间。菜单加载分支跳过 lastLevel 写入、已保存编辑数据应用和普通编辑器 UI 更新。以上为代码实现，仍需运行回归确认。
+- Rust 实现代理报告 WASM cargo check、cargo build 与局部 git diff --check 通过。尚未重新生成浏览器绑定文件、实测 TitleWater 背景、测试地图点击 / 版本切换 / 快速切图 / 深链接，也未重新打包 Windows EXE。dist 发布版未更新。
+- 已知待办：移除无实际绑定的 ⌘ K 提示；复核 ARCHIVE / 03、相机参数页脚及装饰圆环是否保留；调整为更像游戏主界面的构图；验证小窗口布局。当前机器 Steam assets 路径尚未重新定位，旧文档的 D 盘 Steam 路径不存在；不能据此判断资源缺失。全盘 glob 遇系统目录拒绝访问且输出过大，后续应从 Steam 库配置 / 桌面配置定向定位。
+- 恢复时先阅读上述四个源码文件的当前内容，保留仓库已有的历史未提交修改。先完成真实资源浏览器验收，再用现有构建脚本生成并验证 Windows 候选包；不要把当前初稿标记为交付完成。
+
+## 2026-11-19 遇境原客户端发布检查
+
+- 已核对 Steam 遇境编辑快照 `target/home-user.scene.json` 的 SHA-256 为 `adbdfaa09e56e65f384d6a95a28ccd864c92a476e7c35650889bc0a96fa5c0da`。当前导出按钮只下载编辑器场景 JSON。旧版转换器只升级 `BstBaked.meshes`，不读取编辑场景。
+- Steam 遇境含 `Objects.level.bin`、`BstBaked.meshes` 和生成的 `Resources.lua`。已检查项目文档、Steam 安装目录及 `Sky Tools` 的候选工具，暂未定位到能发布完整编辑场景的入口。原客户端加载未验证，未写入 Steam 安装目录。
+
+- 根据用户指出的 `Sky Tools` 路径复查，`SkyToolkit.zip` 中的 `bin_json_conv.py` 对 Steam 版原始遇境 10,094 条对象做了 BIN → JSON → BIN → JSON 往返，语义一致。`bin编辑.html` 的保存操作经实测逐字节复制输入。原始对象记录保持原样，追加 5 条装饰 `LevelMesh` 后，独立 Rust 解析得到 10,099 条对象和 701 条 LevelMesh。椅子使用近似材质。
+- 用 `sky_meshes_editor.py` 的 GEO0 写入器和随 `old-to-new.zip` 提供的 meshoptimizer 编解码器导出地形。补齐了原工具未保留的头字段及区段对齐。重新解析的 30,838 个顶点与 Rust 笔触回放结果逐字节相同，69 笔修改了 11,022 个顶点高度，原索引、LOD0 和 METR 保留。
+- 本机候选文件在 `target/native-home/CandleSpace/`，只包含地形和 5 件摆放道具的改动。21 处云、16 处草、28 处花仍在原 JSON，碰撞和原客户端加载未验证。随后进行了两次 Steam 原客户端试跑，首次观察到正常响应的窗口，但两次均未取得候选资源已加载的证据。试跑结束后原件已恢复，安装目录的两个文件再次通过原始 SHA-256 校验。详见[遇境原客户端交接](home-handoff/README.md)。
+
+## 2026-11-19 Steam 遇境 Windows 单机试玩
+
+用户随后明确要求由《光遇》原客户端加载编辑后的遇境。下述独立试玩包未达到该目标，Steam 游戏目录未改动。Steam 商店页未列出创意工坊或地图导入功能，原生加载路径尚未验证。
+
+- 从编辑器 WebView2 的 Steam CandleSpace 存档提取版本 3 快照，包含 70 个节点（21 云、16 草、28 花、5 资产）和 69 处地形笔触。打包脚本通过 `-HomeScene` 嵌入快照，启动时校验 Steam 资源库指纹并加载编辑后的地形及碰撞。
+- 播放器使用独立 WebView2 配置，直接从出生点进入第一人称步行。沿用本机 Steam 资源读取，关闭编辑面板和 localhost 服务器。目标机器需要相匹配的 Steam assets 与 WebView2。
+- 运行最终候选 EXE，验证内嵌 JSON 与原快照逐字一致，编辑存档命名空间为空，CandleSpace 成功渲染，按 D 移动约 3.05 米。编辑器和桌面合计 20 个单元测试通过。此次未在另一台电脑验证资源目录选择。
+
+## 2026-11-19 体积云、植被、原地形雕刻与资产材质
+
+- 云笔刷调用已安装的 `CloudFluffy` 体积渲染和官方合成，读取原始关卡的烘焙云格与噪声。缺少可用云格时尝试本机 `Storm` 资源。编辑器把每笔的相机光线和太阳方向变换到原始云格裁片。裁片尺寸有限，烘焙环境光来自源区域。
+- 草和花笔刷将布点送入安装资源中的 `GrassBlade` 和 `Flower` 渲染路径，沿用关卡风区及本机贴图。布点参数由编辑器控制。
+- 地形笔刷按高度与 X/Z 坡度修改原地形顶点、法线和步行碰撞。保留原始拓扑、材质、阴影及 AO 烘焙数据。版本 3 场景 JSON 记录笔触并兼容旧节点，原资源只读。雕刻精度受原网格密度限制。
+- 资产卡片与放置模型改用同一套材质绑定。按完整模型路径从已加载关卡查找原始漫反射纹理、色调、UV 和透明裁切。未知材质使用中性灰。此前的粉色来自散装网格的调试顶点色。预览使用简化光照。
+
+- Windows 发布包和 Chrome 回归通过。遇境验证缩略图有可见像素、放置资产持久化并绘制材质、原地形笔触擦除和撤销、三个笔刷各自产生绘制，以及节点保存、重载和步行传送。两处机位分别做了云笔触添加与撤销的截图；测试未逐像素验证与游戏客户端一致。
+
+## Windows 单文件离线导入
+
+- 发布版内嵌官方 Windows x64 Python 3.14.10 与 Node.js 26.13.1 及许可证。构建时校验上游 SHA256，导入时解压到独立临时目录，通过绝对路径执行，并在完成时清理。
+- 将 PATH 限定为系统目录，确认无法解析 Python 和 Node.js 命令后，实际转换 Android APK 3 张地图、iOS IPA 24 张地图和资源 ZIP 1 张地图。逐个检查输出 LVL0 0x3D，并验证临时目录清理。
+
+## 2026-11-19 可视化编辑卡片
+
+- 编辑界面拆成左侧资产库、底部笔刷、右侧属性三张独立卡片，中央保留可点击视口。资产库按家具、组件、场景等分类分页，缩略图由本地模型几何和顶点色生成。云、地面、草和花显示笔刷几何预览。点击预览后可直接在视口放置或刷绘。
+- 属性卡可编辑 XYZ 位置、旋转（度）和缩放，修改接入原有保存和撤销。缩略图独立于主视口渲染，按需加载并在切换资源库时清空缓存。
+- Chrome 连到 Windows 发布候选包，实测分类切换和分页、模型预览与放置、四类笔刷、擦除撤销、属性输入和轴拖拽、重载恢复及步行跨图。旧版可执行文件运行中，新版以 `dist/SkyEditor-cards.exe` 单独交付。
+
+## 2026-11-19 场景编辑工作区
+
+- 镜头按钮旁新增场景编辑开关，底部工作区提供分类搜索、节点列表、放置、刷绘、擦除和撤销。云朵、地面、草、花使用原创预览几何。调节半径可改变覆盖范围，密度可改变散布数量或地面笔触间距。散装模型使用顶点色预览，因为模型文件中缺少关卡实例的材质绑定。
+- 节点按资源库和关卡自动保存，支持 JSON 导入导出与版本 1 方块。版本 2 记录稳定 ID、世界坐标、旋转、缩放、资产路径和传送目的地。方块与刷出的地面参与步行碰撞。选择节点后可拖拽 XYZ 轴，G／R／S 切换变换。
+- 传送门支持同图及跨图目的地，并可指定目标存档点 ID。退出编辑后通过步行进入触发区。存档点按资源库与关卡记忆，地面和传送门均为增量节点。场景 JSON 保留可由未来运行时读取的数据，独立平台包仍需实现。
+- 34 项 Rust 测试通过。Chrome 连接 Windows 发布包的本地服务，验证四种笔刷、擦除与撤销、拖动 X 轴、重载恢复，以及实际步行穿过自建传送门从遇境抵达晨岛。原有方块在重载后仍支持角色落地，撤销后恢复原地面。
+
+## 2026-11-19 方块节点接入步行碰撞
+
+- 渲染与步行碰撞共用 `sky-core` 的单位方块几何。保存成功后立即同步碰撞，撤销时同步移除。关卡重新加载后，在创建步行角色前恢复已保存节点的碰撞。原始 BIN 保持只读，已有版本 1 节点存档可直接使用。
+- 方块碰撞单独更新，与原关卡碰撞取最近命中。角色可以被方块侧面挡住、落到顶面，放置时也可拾取方块顶面继续堆叠。Rust 测试覆盖挡路、落地及移除后回到原地面。Chrome 在遇境验证重新加载后角色能站在原方块顶面，撤销后同一位置落回地面，地图间存档隔离。Windows 打包通过，浏览器回归运行于独立端口的发布 WASM。
+
+## 2026-11-19 四种资源导入入口
+
+- 桌面地图页提供 APK / IPA / ZIP 文件选择和 assets 文件夹选择。接受 Steam 游戏根目录、data 或 assets 目录。切换目录后重新生成只读索引，资源库列表支持切回 Steam，并记住所选版本。
+- 样本转换通过：Android 0.8.3 APK 3 关、iOS LA 0.1.7 IPA 24 关、独立资源 ZIP 1 关。Chrome 在发布候选版验证 Android、iOS 与 Steam 切换，恢复 Steam 选择后识别 116 关并打开遇境。遇境放置两块、重开恢复、撤销及地图隔离通过。
+
+## 2026-11-19 物体放置第一阶段
+
+- 新增 `sky-core::scene_edits`。版本 1 的节点记录包含资源库指纹、关卡目录、递增 ID、类型和 Y 朝上的世界坐标。编辑器按资源库和关卡自动保存 JSON，保留不兼容记录，原始资源仅用于读取。
+- 视口拾取复用步行碰撞，点击 200 米内平缓表面放置原创单位方块。方块进入不透明深度绘制，同一帧可用一次实例化绘制处理所有方块。放置节点当前为装饰，不加入角色碰撞。
+- 桌面从同一存储源恢复节点。存档目前随 WebView 或浏览器的本地存储配置保留。将来独立 Android 试玩端可读取同一份节点数据格式。
+
+## 2026-11-19 ZIP 导入与版本筛选
+
+- 桌面文件选择器支持 ZIP，可读取含地图资源的 ZIP 或内含 APK / IPA 的 ZIP。用 0.8.3 分包 ZIP 导入 3 张地图，用独立遇境资源 ZIP 导入 1 张地图。
+- 导入完成后进入该版本。关卡列表和传送目的地只使用当前版本的地图。启动时恢复上次选中的版本。Chrome 验证 Android 显示 3 张地图、iOS 显示 24 张，切换后重新打开保留选择。
+
+## 2026-11-19 手机原包 PVR 贴图
+
+- 旧版资源库优先解析对应包中的 PVR v3 贴图。后台解码保留 mip 链，经现有 RGBA8 上传路径进入 WebGL。两套样本共解码 373 张贴图及 1,818 层 mip，覆盖 Android ETC2 RGBA8 和 iOS PVRTC1 RGBA 2/4 bpp。PNG 尚未接入材质读取。
+- Chrome 通过桌面候选版验证 Android 遇境和 iOS 晨岛的后台解码像素进入 WebGL，包含石材、地面和门框贴图。Android 晨岛和 iOS 晨岛终点的大蜡烛样本机位分别捕获 17 次和 8 次 Candle 绘制，两处均捕获 Flame 和雾合成绘制。蜡烛保持原记录缩放，网格类型映射仍是编辑器预览值。
+
+## 2026-11-19 Windows 发布包加固
+
+- 新增独立发布脚本 `scripts/build_hardened.ps1`。固定 BLA 3.5.1，使用 `maximum` 档加固生成的 WASM 和最终 Windows PE，剔除暂存目录里的源映射。开发目录 `web/` 和游戏资源无需修改即可重新构建。
+- Node 验证加固 WASM 可以编译，保留原有 301 个导入及 29 个导出。Windows 桌面两项路由测试通过。EXE 由 3,710,464 字节降至 3,488,256 字节。
+- 在桌面和 Web 入口加入授权说明。BLA 增加静态分析成本，离线客户端运行时仍可被观察。
+- 通过桌面版 8137 服务用 Chrome 在 RTX 5070 上测 MainStreet 固定机位（1600×900，预热 3.5 秒，采样 3×5 秒）。三轮 FPS 中位数 57.29 → 61.28，同为 1,563 次绘制和 1,162,282 个三角形，关卡报告加载 2.8 秒。两个版本均打开 iOS 旧版遇境，尚未比较其稳定帧画面。
+- 已将同一 SHA-256 的候选文件发布为 `dist/SkyEditor.exe`，上一版保留于 `dist/SkyEditor.pre-bla.exe`。
+
+## 2026-11-19 旧版传送门步行复测
+
+- Chrome 连接当前发布 EXE 的 8137 服务，从 iOS LA 0.1.7 晨岛机位 `64.4,39.4,136.4,-0.785398,0` 选择原本通往 DawnEnd 的传送门 BstNode_161，将目的地改成同一资源库的 Rain。刷新后确认设置仍在。按 G 进入步行模式，再按 W 沿地面走入入口，实际切换到旧版 `zlegacy/Data/Levels/Rain`。测试结束恢复原目的地。
+- Android 0.8.3 遇境也通过同一发布 EXE 的步行回归。选择黎明之环入口 `BstNode_2753888319` 并把目的地明确设为旧版 `zlegacy/Data/Levels/Dawn`，刷新后检查保存值。从 `8.6,2.2,0.0,1.938,0` 按 G、W 沿门洞前进，约 0.75 秒后在 `(11.2, 1.7, 1.0)` 触发切换，并确认 Dawn 完成加载。测试结束恢复原设置。
+
+## 2026-11-19 旧版 APK / IPA 导入
+
+- 桌面端支持导入本地 APK、含 split APK 的外层归档和 IPA。两套地图资源保存在独立目录中，优先使用对应包的模型和可读贴图。Windows 转换入口需要 PATH 中的 Python 3 和 Node.js。
+- 两个样本共转换 27 个 LVL0 文件。Android 有 3 个，iOS 有 24 个。转换保留烘焙顶点光照及关卡边界，旧云层距离场存在近似。Android 遇境有 31,801 个地形顶点。iOS 遇境源文件不含地形组或裙边，保留 320 个静态模型的光照记录。iOS 晨岛和晨岛终点分别解出 71,954 和 60,262 个地形顶点。
+- 旧版环境字段进入现有编辑器的光照与雾渲染。部分手机贴图格式缺少对应路径或受解码支持限制。兼容预览的画面仍以可读的本地资源和当前着色器为准。
+- Chrome 通过桌面 EXE 的本地服务加载两个包的遇境和晨岛。四个样本都捕获到 Flame 和雾合成绘制。Android 晨岛、iOS 遇境和 iOS 晨岛分别捕获到 17、56、48 次 Candle 绘制。旧版大型蜡烛的类型与绑定仍未核实。iOS 的 Prairie_Tutorial 对象表损坏，仍无法打开。
+- 传送门面板按关卡目录保存每个入口的目的地。Chrome 实测从 iOS 晨岛按 W 穿过 BstNode_161 进入同资源库的 DawnEnd，再将目的地改为 Rain，刷新后确认设置仍在，点传送进入旧版 Rain。Windows Release、WASM、5 项编辑器测试、10 项渲染测试、2 项桌面测试、2 项导入测试和 5 项转换测试通过。
+
+## 2026-11-19 旧版安装包回归
+
+- Android 0.8.3 样本是嵌套分包，地图在 `split_initial.apk` 中。3 张地图的 TGCL 和转换后的烘焙网格均通过原生解析。源烘焙容器分别为 LVL0 0x36 和 0x33。
+- iOS 0.1.7 样本有 24 张地图，源烘焙容器为 LVL0 0x34 和 0x33。`Prairie_Tutorial` 的主 BIN 有两处损坏，导入时使用包内经 SHA-256 核对的备份。`WorldEmpty` 的主 BIN 和备份相同，导入器识别其固定 SHA-256 并恢复 `previewGridResolution` 的字符串偏移。修复后 24 张地图的 TGCL 与烘焙网格全部通过原生解析。两种恢复在导入报告中单独列出。
+
+## 2026-11-19 火试炼动态烛光
+
+- 官方 MeshSh、SandSh 等材质通过 `u_lightPRTex`（相机坐标中的位置与衰减项）与 `u_lightCSTex`（颜色与衰减项）读取 32×16 屏幕分区的点光源。此前这两个采样器绑定黑色回退纹理。`light_tiles.rs` 从点亮预览的烛芯生成分区数据，地形和网格使用原有官方材质着色器照亮附近表面。每区最多 16 盏灯，无投影阴影。原版火焰卡片参数、点光源强度、半径与启用规则仍待核对。
+- Chrome 通过打包后的 EXE 服务在 Dawn_TrialsFire 机位 `(-0.73,65.20,-86.89,-0.050,-0.455)` 固定相机和场景时间，仅清空点光源纹理并保留 Candle 与 Flame 绘制。开启点光源时有 66,133 个像素的至少一个 RGB 通道提升超过 16，恢复绘制后与首次开启相比无像素差超过 16。Windows Release、WASM 构建和 13 项 Rust 测试通过。
+- 云野村庄机位 `(67.30,191.16,383.60,-0.105,-0.547)` 的旧光晕通过透明合成压暗背景。改为雾合成后的加法绘制。同机位固定帧对照消除了遮罩造成的压暗，但切换光晕时未测到可见像素差，柔光在该机位的可见性仍待核对。
+
+## 2026-11-19 烛芯和光之翼预览调整
+
+- 遇境给定机位前有四组纵向叠放的 CandleObject。中央三条 #14 / #5694 / #2361 属于类型 1 / 5 / 6，Y 分别为 1.4016 / 1.6160 / 1.8270，分别归在不同蜡烛组，启动时均为禁用。编辑器全点亮预览会同时显示各组。烛身变换固定，原版何时切换组仍待核对。
+- 云野村庄给定机位前有 20 支烛身，类型 1 / 8 / 9 分别为 12 / 7 / 1，Y 均为 253.5478，缩放因物件而异，原始 lit=false。两个机位的取样视锥内没有独立 Flame 记录。
+- 官方 Flame 顶点阶段以 v=0.09 为局部原点，片元阶段使用 phase × 100 + time × 3，颜色对由顶点颜色的字节通道选择。编辑器据此把火焰固定在烛顶附近，缩小火焰输入卡片，补上使用第二组颜色和固定噪声相位的红点。尺寸、颜色和偏移为预览值。独立 Flame 保留原卡片输入。
+- Chrome 在两个机位均捕获到官方 Candle 和 Flame 绘制。关闭 Flame 绘制时，遇境和云野村庄的整帧分别有 817 和 2,538 个像素的最大 RGB 通道变化超过 24，恢复后两处均无像素超过该阈值。
+
+- 无网格链接的光之翼使用本地 White 贴图和官方 UnlitAlphaColor 的自发光参数呈现金色，并用本地 UnitPlane 与 UIStarGlow 绘制始终朝向相机的独立光晕。光晕参与深度测试，且不参与拾取。原版动态光晕参数仍待核对。
+- Windows Release 和 WASM 重建成功。Chrome 通过 EXE 的本地服务复测两个机位，分别观察到 56 和 114 张红色烛芯卡片。云野村庄相同机位比接入光晕前多 5 次 UnlitAlphaColor 绘制。
+
+## 2026-11-19 蜡烛、火焰与光之翼
+
+- 安装资源中的 BIN 共发现 5,693 条 `CandleObject` 和 2,552 条独立 `Flame`。蜡烛类型计数为 0=441、1=3,104、2=2、3=424、4=185、5=311、6=304、8=789、9=115、10=18。类型 6 原始记录均为禁用。BIN 提供变换与玩法状态，未找到运行时模型绑定、烛身颜色、火焰顶点流或调色板。
+- 编辑器按 BIN 的位置和缩放显示并点亮已识别类型的蜡烛，保留原始检查器记录。烛身读取安装包的模型并走官方 Candle SPIR-V，火焰走官方 Flame SPIR-V。预览采用推定的类型映射、烛身颜色与火焰卡片输入。独立 Flame 记录尊重显式 shouldRender=false。火焰颜色与雾距离分别混合，沿用不透明物件深度遮挡。
+- 光之翼使用雨林剧场中可追溯的组合。WingBuff #1402 经 Clump #2120 指向 LevelMesh #1991，使用 WingBuffChild_05、UnlitAlphaColor 与 BasicGeoAtlas1。编辑器将这组官方资源与材质参数用于缺少网格链接的放置项，尊重 enabled，不重复生成有链接的项。普通光之翼在游戏中的动态发光与收集状态尚未核对。
+- Windows Release、WASM 和 12 项 Rust 测试通过。Chrome 经 EXE 本地服务捕获到 Dawn 的 152 次 Candle draw，遇境和 Dawn 的 Flame 均分颜色、雾距离两次绘制。遇境固定相机 (-0.35,2.45,10.25,3.142,-0.09) 屏蔽 Flame 后有 36 像素的最大 RGB 通道差超过 32，恢复绘制后只余 1 像素差超过 8。Dawn 测试机位在该对照中无可见火焰像素差。
+
+## 遇境空中传送门
+
+- 在用户的高空机位 `(313.48,704.44,742.25,-0.578,-0.754)` 逐个隔离 Portal 绘制，确认空中门来自 CandleSpace BIN 中默认禁用的 #6049 `BstNode_2753888305`。它使用 `PortalAP` 区域，`portalType = 9`。编辑器的「进度物件」开关此前也显示了它。
+- 预览按场景名和对象名排除该记录。Chrome 固定机位在开启进度物件时，全部门面绘制开关的截图差异从 242,714 个像素降为 5 个（最大 RGB 通道差 >32）。地面云巢入口在进度物件关闭时仍有 27,874 个像素通过相同阈值。WASM 与 Windows Release 重建成功，更新后的 EXE 已在 8137 监听。
+
+## 遇境传送门与真实模式镜头
+
+- 遇境 Cloud Nest 门采用关卡中 PortalAP #972，排除隐藏重复项 #5108。预览打开 DawnIntroGate_01 #1346 与 SpStoneLantern #242、#2935 的场景节点，依据 SetRender #2377、#3987 和 Clump #2518 的关联。独立火焰 #5086、#545 尚未接入。
+- 官方 Portal 着色器走透明混合，常规场景深度没有它的记录，真实模式把无不透明深度的像素作为天空处理时会抹掉传送门。真实模式现在用单独的 RGBA16F 目标绘制官方 Portal，复用场景反向深度进行不透明遮挡，再按 alpha 合成到镜头输出。云层目前没有对传送门做独立距离排序。
+- 移除了手电的碰撞网格阴影图、遮挡采样和体积光步进。手电保留柔边圆斑，标准和幽闭镜头用平滑距离衰减与弱光晕。场景曝光设置沿用原值。
+- 顶栏「镜头」下拉提供标准、损坏磁带、幽闭视野、夜视。损坏磁带做慢速横向漂移、扫描线和色彩拖影，幽闭视野收窄视窗和光斑，夜视用单色绿并提升暗部。预设保存到 `sky.bodycamPreset`，与真实模式导出共用画布。系统减少动态效果开启时停用横向漂移并固定颗粒。
+- Windows Release 和 WASM 构建完成，GLSL 检查与 11 项 Rust 测试通过。Chrome 从 EXE 的 localhost 服务加载 CandleSpace、MainStreet，验证了四种预设的 VideoFrame 像素、预设保存和减少动态效果设置。遇境固定机位禁用官方 Portal 绘制后，导出帧亮像素通道数从 1,620,768 降至 1,460,825，确认传送门进入真实模式输出。
+
 > 按时间倒序（最新在最上面）。**当前状态请先看 [STATUS.md](STATUS.md)**；这里是每一步的过程、逆向地址和验证方法，供追溯。
 > 新的一节加在本说明下面，标题格式 `# 日期 时间 主题`。
 
 ## 目录（最近）
 
+- 2026-11-19 遇境云巢门框、门面与灯笼
+- 2026-11-19 真实模式体积手电、录像标记和变焦
+- 2026-11-19 遇境传送门缩略图修复
+- 2026-11-19 遇境传送门渲染排查
+- 2026-11-19 真实模式恢复烘焙光照并压暗
+- 2026-11-19 真实模式手电光斑、亮度与烘焙光照
+- 2026-11-18 水试炼天空回归恢复与完整排查
+- 2026-11-18 23:26 水试炼 FogCylinder 遮罩修复
 - 2026-11-18 18:45 相机 FOV 滑块
 - 2026-11-18 18:30 exe 图标：左上角星标
 - 2026-11-18 18:10 Q/E 改为倾斜镜头 + 逐帧导出（修 60fps 卡顿）
@@ -48,6 +631,74 @@
 - …… 共 58 节
 
 ---
+
+# 2026-11-19 遇境云巢门框、门面与灯笼
+
+- 遇境（CandleSpace）的云巢门框 `DawnIntroGate_01`（BIN #1346）和两盏 `SpStoneLantern`（#242、#2935）在地图数据里默认同时禁用 `render` 和 `enabled`，由任务图的 `SetRender` 和 `Enable` 节点启用。
+- 编辑器按这三个物件的名称启用原始模型。门面启用 `name_mainstreet`（#972），继续排除重叠的隐藏版本。沿用现有官方着色器路径。[worker.rs](../crates/sky-editor/src/worker.rs)
+- 灯笼火焰是单独的 BIN 对象（#5086、#545），本次恢复灯笼模型。
+- Web/WASM 与 Windows Release 构建通过。Chrome 在 `CandleSpace` 的 `-0.46,2.15,29.98,0,-0.05` 机位完成渲染并记录 9 次官方 `Portal` 绘制，同时保存关闭「进度物件」后的截图。
+
+# 2026-11-19 真实模式体积手电、录像标记和变焦
+
+- 真实模式沿视线做 12 步体积散射采样，反向 Z 深度限制可见光束长度。灯到表面的射线再用 8 个深度样本近似遮挡。视口外和深度缓冲未记录的表面不参与遮挡。[bodycam.frag](../crates/sky-render/src/bodycam.frag)
+- 画面左上角加入红点和 REC，左下角加入固定日期 1986/3/19。点阵字体使用柔边和轻微横向重影，直接写入录制使用的 WebGL 画布。
+- 全速跑步摇晃频率约提高 14%，步频和幅度轻微变化。C 平滑切换变焦，首次 1.5×，滚轮在变焦时微调到 1.15×–2.5×。固定时钟导出保留开始录制时实际显示的倍率，和轨道 FOV 叠加。系统减少动态效果时停用摇晃并立即应用变焦。[camera.rs](../crates/sky-render/src/camera.rs) · [viewport.rs](../crates/sky-editor/src/viewport.rs)
+- GLSL 校验、9 项渲染测试、Web/WASM 和 Windows Release 构建通过。Chrome 在 MainStreet 校验了 C 放大、滚轮微调、恢复及录制时锁定倍率，并读取了真实模式画布的 VideoFrame。
+
+# 2026-11-19 遇境传送门缩略图修复
+
+- 遇境 BIN 的七扇标准门只有 portalType 1–7，贴图为空，UV 为全零。Nintendo_CandleSpace 的 BIN 对相同类型显式列出 PortalDawn / Day / Rain / Sunset / Dusk / Night / Storm。此前编辑器将空贴图回退到整个 Portal 图集，因此各门重复显示所有地图缩略图。
+- 本机安装的 `initial/Data/Resources/Persistent.lua` 第 568–591 行定义 Portal、StorySpacePortals 的 ImageRegion。Portal 的七个地图区域依次占据 3×3 图集中前七格，PortalAP 位于第八格。PortalAP、PortalWhite 等是区域名，资源索引中没有同名 KTX 是正常的。现在提前转为实际图集名称及 UV 偏移和缩放，再绑定给原有官方 Portal Shader。
+- 主街三条 type 10 记录与 PortalWhite 区域的四角坐标一致，支持将 BIN 的 uvBounds 读成四角，再转换成着色器的偏移和缩放。遇境 #5108 的 U 宽度为零，并与云巢 #972 重叠。遇境预览只显示正常云巢门面，原始对象和链接保留。伊甸入口仍受场景实体门的遮挡。
+- 用户给出的三个固定镜头均通过 Chrome 验证。每帧捕获 9 次官方 Portal 绘制，逐次核对了 1024 像素图集绑定和上传的 UV 区域。修复前后 Portal 片元程序文本一致。三个镜头的前后截图分别有 122,669、165,429、29,542 个像素的最大 RGB 通道差超过 32。格式库 3 项测试、Web/WASM 和桌面 Release 构建均通过。
+
+# 2026-11-19 遇境全景门框和门面
+
+- 用户全景镜头 (0.62, 9.19, -20.58, 3.070, -0.240)。关卡的 19 个常驻 LevelGates 实例均没有活动标签，其中 5 个初始禁用的门框预览此前跟随「进度物件 / 光效」。现在这些门框在遇境预览中走各自模型图层，不随活动或进度开关隐藏。原始 BIN 不变。链接加 `activities=0` 可默认隐藏活动物件。
+- Chrome 在该镜头、活动关闭时捕获到 10 次官方 Portal 绘制。单独停掉再恢复 Portal 绘制，最大 RGB 通道差超过 32 的像素数为 12,580。停掉绘制与关闭进度组的截图对比，超过同一阈值的差异从修复前 39,860 降到修复后 437。
+- 伊甸入口 Portal #5089 位于关闭的实体门后方，单独绘制时在该镜头没有超过阈值的像素差异。远处大型 #6049 同样没有明显像素差异，去向未确认。保留原场景深度遮挡。Web/WASM 和桌面 Release 构建通过。
+
+# 2026-11-19 官方 Portal 门面预览
+
+- 从本机关卡 BIN 读取 Portal 的变换、UV 裁切和翻转、贴图名称、初始启用状态及亮度参数。编辑器用完整变换定位预览平面，经现有 SPIR-V 转译管线运行本机官方 Portal 程序，并在透明合成阶段使用已复制的不透明深度。
+- 在「半透明模型」下显示门面，初始禁用的门面计入「进度物件 / 光效」，只有此类门面的关卡也提供开关。门框和可点击的关卡跳转标记沿用各自的现有路径。
+- 遇境 #972 由云巢链接 #5034 引用，位置为 (-0.457, 1.905, 20.977)。#5108 距离约 0.062，预览时可能叠加。PortalAP 和 PortalWhite 尚未找到同名贴图，缺失时优先用本机 Portal 贴图。原版运行时门面形状、启用条件与 PortalGeo 参数仍待核实。
+
+- Chrome 帧追踪中，遇境有 10 次官方 Portal 绘制，云巢有 13 次。遇境使用固定镜头 (-0.46, 1.91, 26.98, 0, 0) 做像素对照。仅跳过这些绘制时，截图中央 600×600 区域约 11.4 万像素的最大 RGB 通道差超过 16。恢复绘制后，两张启用截图在该区域没有超过阈值的差异。Web/WASM Release 和 Windows Release 构建成功。
+
+# 2026-11-19 遇境传送门渲染排查
+
+- 编辑器已有可点击的传送标记，点击会打开目标关卡。初次排查时门面尚未接入 3D 绘制。跳转标记入口是 [app.rs](../crates/sky-editor/src/app.rs#L1744)。
+- 根据此前关卡排查记录，遇境云巢入口是 Portal #972，引用 PortalAP，portalType 为 12，关卡默认禁用。记录将门面归为原版引擎运行时生成的网格，关联官方 Portal / PortalGeo 着色器。本次仅核对仓库源码与既有记录，未重新验证该生成过程。
+
+- 本机 BIN 验证：遇境 10 个 Portal 均为关卡初始禁用，云巢 13 个中 #10115 初始开启。门框是独立的 LevelGates 网格，部分随进度开启。四个抽查关卡均没有引用 Portal 或 PortalGeo 的 LevelMesh。
+- 官方 13f 反射表：Portal 读取世界位置、UV 和作为贴图 UV 偏移与缩放的顶点颜色。片元输出颜色与距离两路 MRT，可接现有透明层。已找到 Portal、StorySpacePortals 和噪声 KTX，本地资产索引中尚未找到 PortalAP 或 PortalWhite 同名文件。
+
+# 2026-11-19 真实模式恢复烘焙光照并压暗
+
+- 恢复正式着色器和备用地形路径对「烘焙光照」开关的读取，默认开启。两条路径分别通过 `set_render_options` 和 `u_noBaked` 应用设置。
+- 在真实模式的最终合成压暗画面。表面输出系数从 0.84 降到 0.66，体积云色阶从 `0.020 + 0.075 × 云亮度项` 降到 `0.017 + 0.065 × 云亮度项`。
+- GLSL 校验、6 项渲染单测和网页版、Windows Release 构建通过。Chrome 在 MainStreet 完成真实模式截图和 VideoFrame 采样。
+
+# 2026-11-19 真实模式手电光斑、亮度与烘焙光照
+
+- 真实模式的 WebGL2 最终合成读取反向 Z 深度，对表面计算第一人称手电照明，再叠加鱼眼、暗角、颗粒和镜头运动模糊。体积云用独立覆盖和深度保留深灰轮廓，天空保持黑色。视口和录像读取同一个画布。上一轮把取景框加宽到 1.45:1，鱼眼径向系数从 0.58 提到 0.68。
+- 排查确认手电光斑由光锥余弦阈值控制，照射长度由距离衰减控制。光锥阈值从 0.70 / 0.960 提到 0.75 / 0.968，外侧半角约从 46° 收到 41°。距离衰减恢复到 32–95 个世界单位。表面最终输出乘 0.84，云层也稍微压暗。[bodycam.frag](../crates/sky-render/src/bodycam.frag)
+- 真实模式在每帧关闭官方着色器已接入的烘焙光照通道，也关闭备用地形路径的烘焙顶点光照。退出后按原编辑器设置渲染。已经混入材质底色的光影没有独立通道可供切换。[viewport.rs](../crates/sky-editor/src/viewport.rs) · [preview.rs](../crates/sky-render/src/preview.rs)
+
+- 验证通过 GLSL 校验、6 项渲染单测和 Web/WASM、Windows Release 构建。首次浏览器验证因本地开发服务器未启动而失败。用只读游戏资产启动服务器后，Chrome 在 MainStreet 完成真实模式截图和 VideoFrame 采样。
+
+# 2026-11-18 水试炼天空回归恢复与完整排查
+
+撤回局部水体雾合成中覆盖天空颜色的分支，保留潮汐、垂直水深混合及 FogVolume 代理过滤。复现机位、地表材质与雾参数检查、失败实验及发布前后的像素对照见[水试炼渲染排查](WATER_TRIAL_RENDERING.md)。
+
+# 2026-11-18 23:26 水试炼 FogCylinder 遮罩修复
+
+- **复现**。在水试炼切到「烘焙光」，可以看到圆柱形遮罩。[复现机位](http://localhost:8137/?dev=1&level=Dawn_TrialsWater&cam=155.64%2C86.56%2C-71.71%2C-0.788%2C-0.175) · [回归机位](http://localhost:8137/?dev=1&level=Dawn_TrialsWater&cam=16.57%2C64.91%2C-61.69%2C-0.014%2C0.036)
+- **定位**。`LevelMesh #548 / BstNode_1926758587` 使用 `FogCylinder` 网格和 `FogVolume` 着色器。单独关闭「雾体积」材质分类后，普通着色和烘焙光模式中的遮罩均消失。
+- **修复**。收集半透明批次时跳过 `FogVolume`，避免其代理网格直接写入场景颜色。此前试验性的自动曝光上限已撤回。局部体积雾渲染仍待接入。[preview.rs](../crates/sky-render/src/preview.rs#L938)
+- **验证**。固定机位与潮位，将修复版和旧版关闭「雾体积」的截图对比。RGB 任一通道差值超过 5 的像素在普通着色、烘焙光和回归机位中分别占 0.25%、0.23%、0.23%。渲染器单测 3 项通过，网页版和桌面包均已更新。
 
 # 2026-11-18 18:45 相机 FOV 滑块
 
@@ -1187,3 +1838,53 @@ URL：`http://localhost:8137/?dev=1&level=Prairie_Village` 直接进关卡。
 ## Git
 
 仓库目前**没有任何 commit**，全部文件 untracked。本轮开始前已把源码快照打包到 `dist/snapshots/sky-editor-src-20261116-0043.zip`（174 KB，69 个文件，不含 `target/`、`web/pkg`、`Sky Tools/`、`dist/`）。
+
+## 2026-12-14 · 官方花草（FlowerBarn）移植
+
+- 移植县小威 Sky_Map_Editor_0318 的 FlowerBarn 还原代码（署名与许可见 `docs/THIRD_PARTY.md`）→ `sky-render/src/flowers.rs`。
+- FlowerPatch 不再在 worker 里自己撒点，改为在 payload 中传递原始字段（`VegetationData.patches`），主线程按官方算法生长：
+  按三角形面积和噪声确定种子，每个种子最多 4 个 patch，初始预留点数；每帧根据距离计算目标数量，
+  每帧最多新长 300 个点，使用 32768 个槽位的点池，淡入淡出步长 ±15。
+- 使用官方 32 字节点格式和 PC 版 Flower-13f 着色器（点精灵）；`type=1` 的 patch 画成草叶。
+- 编辑地形后花草会跟着新地形重新生长（构建时传入编辑后的地形）。
+- 实测：黎明（Dawn）98 个 patch、47075 个初始点；云野蝴蝶平原 163 个 patch、22227 个初始点；构建约 0.3 秒，每帧更新约 1.5 毫秒（原生）。
+
+## 草与花对照朋友项目修复（2026-12-14）
+
+参考 县小威 Sky_Map_Editor_0318（refs/，只读参考；FlowerBarn 核心早已移植到 sky-render/src/flowers.rs 并保留署名）。
+
+- `u_unitHeightFrac` 原来写死为 1.0，现改为投影矩阵的 |proj[1][1]|。Flower 的点大小公式为 0.5 × frac × 视口高 × w^-0.75 × size，之前草叶和花只画出原版的 58%。所有点精灵着色器（粒子、拖尾、云点）都受影响。
+- 全局 `u_windPattern` 绑定 GrassNorTex1（IDA：Sky.exe sub_14148DF80），models.rs 中植被、帆、斗篷改用同一张纹理。
+- 删除自造的 GrassBlade 铺草：Sky.exe 中没有 "GrassBlade" 字符串，PC 版所有草叶和花都由 FlowerBarn 根据 FlowerPatch 生成。
+- 笔刷种草/种花改为每笔一个覆盖笔刷圆的 FlowerPatch，预览与导出共用同一 donor 规则（`vegetation::placed_patches`），提交后由 `vegetation::sync` 重建 FlowerBarn，编辑器所见即游戏所得。
+- sky-tools 新增 `patches <assets> <level>` 命令：列出 FlowerPatch 的参数。
+
+待做：FlowerShadow（草花阴影 pass）、水模拟对草的推开效果（u_waterSimNorm）、草花颜色与原版截图对照。
+
+## 草花改为 PC 版 FlowerBarn + 蝴蝶（2026-12-14 第二轮）
+
+朋友项目逆向的是 macOS 版。用 IDA 对照 PC 版 Sky.exe 后，整体改写为 PC 逻辑（sky-render/src/flowers.rs）：
+- u_unitHeightFrac = 0.5 × proj[1][1]（sub_14154FA20，u_proj 位于相机 +496，取 +516）。上一版少乘了 0.5，所有点精灵都大了一倍。
+- 种子（sub_141220F30）：三顶点中任一材质匹配即为候选；按「面积/ds > 1.0015 − h(k)·2⁻³¹」抽样，掩码 0x1FFFE000，最多 4096 个；每个种子拆成花簇和草簇（sub_141220C40）。
+- 只有花有初始点，总预算 32768；草全部按帧生长。
+- 每帧（sub_1412238C0 / sub_1412255B0）：视深门槛花 500 m、草 60 m；目标数 = 0.5 + 总数/√max(1, 视深 − max(10, 2r))；先缩减，再按距离由近到远生长；每帧预算 300（首帧 1500），每簇每次最多 256 个；失败位图不再重试；无透明度淡入淡出；高度/大小乘 growPercentage，0 不画。
+- 生成（sub_141222870）：噪声 x^((x<<13)&0x1FFFC000)，多项式 n(15731n+789221)，无 n² 项；草系材质 0x30–0x33 要求三个顶点全是草系；材质交界噪声过渡；三顶点重心插值光照；PC 顶点布局为 pos / userData0 / color / normal / light0 / light1。
+- 编辑器近似：射线长 4 m 沿用 macOS 版；点池不足时从远处回收；未接角色推开与 35 号材质混色。
+
+蝴蝶（sky-render/src/motes.rs，移植自朋友 mote-stream / spawn-motes / steering）：
+- SpawnMotes 定时发射；MoteParams 游走区域（Marker OBB）内做 Wander + Seek，区域外 Seek；速度 2/8、转向限制 25°–165°、碰撞滑动、扑翼相位；远近尺寸 0.08–0.32，编辑器里用相机代替光崽。
+- 使用官方 MoteAnim 着色器加 CharFlyBeingMiniAAnim 模型，实例化绘制。
+- 颜色按 PC 实例流取白色（sub_140F2CC40 / sub_140F321E0）。模型位置数据的第 12–15 字节不是颜色，朋友版读成了紫红色。
+
+下一步：冥龙完整行为（状态、探照灯、检测、追击，见朋友 dark-creature-*.ts），鸟群、螃蟹、鱼。
+
+## 冥龙（DarkCreature）完整行为（2026-12-14 第三轮）
+
+sky-render/src/dark_creature.rs，移植自朋友的 dark-creature-*.ts、Motion.Seek / FollowRail、rail.ts（Catmull-Rom、最近点、弧长表）；常量取自其 *-native.json。
+- 材质按 PC 版 Sky.exe（sub_1413ECA00）核对后改为官方写法：本体用 Mesh 着色器，贴图为 AvatarMaskBasicTex、AttribSimpleGlow、UpNormal；眼睛是 SpUnitBall + UnlitColor。原来自己编的 Creature 着色器、CreatureRamp、0.30 缩放、速度 14 全部去掉。
+- 缩放 = 轴长 × 1.5 × 0.125（眼睛 × 0.4）；速度 4 并平滑；朝向跟随速度方向。
+- 状态机：巡逻（沿 patrolRail，waitBeforeEyeOpenTime 到点后闪烁睁眼并开启侦测）→ 警觉 10 秒 → 追击 5 秒（探照光圈半径 10 → 2.5）→ 俯冲攻击 2.5 秒 → 返回 → 沿 cooldownRail 冷却（cooldownTime）→ 回到巡逻；startInRest 的冥龙先上浮 7.5 米再入轨。
+- 侦测：眼睛、腹部、两节尾巴、抬高 15 米的近身锚点，加上探照锥；被地形挡住时进入警觉。
+- 眼睛配色为巡逻青白、攻击红、休眠黑（pow 2.2）；眼球朝向做四元数平滑；探照点沿视线下偏 10° 打到地面，加正弦摆动。
+- 编辑器适配：骨骼用模型静止姿态；载入即唤醒；光崽用真实模式的脚下位置代替；地面光圈用一盏点光代替（颜色取眼睛色，半径取光圈半径）；音效、粒子、命中特效、CloudDrop 环境色未接入；警觉时的转头用正弦摆动近似。
+- 渲染器新增 LevelGpu::drive / set_instance_vec4，供外部模拟每帧驱动实例变换和材质参数。

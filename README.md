@@ -57,7 +57,7 @@ Skyforge reads the Sky: Children of the Light installation on your machine and r
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🗺️ 116 levels</h3>
+      <h3>🗺️ 117 levels</h3>
       Grouped by realm and collapsible; Chinese names read from the game's string table; search in either language; one-click switching.
     </td>
     <td width="50%" valign="top">
@@ -75,6 +75,36 @@ Skyforge reads the Sky: Children of the Light installation on your machine and r
       Toggle terrain, cloud sea, opaque / blended models, decals, event objects, grass and more.
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🌼 Grass & flowers (PC FlowerBarn)</h3>
+      FlowerPatch distribution, per-frame growth budget, distance LOD (grass 60 m / flowers 500 m) and point-sprite size follow the PC <code>Sky.exe</code>; painted grass is a native FlowerPatch, so the preview matches the game.
+    </td>
+    <td width="50%" valign="top">
+      <h3>🦋 Creatures</h3>
+      Butterflies (SpawnMotes, wander steering, official MoteAnim) and dark creatures / krill (rail patrol, alert, chase, dive attack, cooldown, eye colour, ground spotlight; official Mesh material).
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>✏️ Editing & export</h3>
+      Place assets, portals, air walls, point lights; grass / flower / ground brushes; terrain shapes; keyframe animation; material editing; model import. Export back into the installed game (Steam / APK) with backups and safety checks.
+    </td>
+    <td width="50%" valign="top">
+      <h3>👕 Wardrobe</h3>
+      Sky Kid outfit viewer with official Avatar shaders, the original action bar (stances / emotes, tiers 1–4, long press), adjustable light and skybox. Icons are read from your local install and are not in this repository.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>⚡ Performance</h3>
+      Official LOD fields, per-instance frustum / screen-size culling, GL state cache, adaptive resolution, uncapped frame rate.
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎬 Camera tools</h3>
+      First-person "real mode" walking, camera tracks, true sub-frame motion blur, video export.
+    </td>
+  </tr>
 </table>
 
 ## ✦ Not done yet
@@ -83,9 +113,10 @@ Full list in [docs/STATUS.md](docs/STATUS.md). Main items:
 
 - Lit surfaces too bright in some scenes (Pearl Island at night, some houses)
 - Temporal anti-aliasing (fine jaggies where clouds meet geometry)
-- Moon, lighthouse beacons, official foliage shading, local water / underwater
-- Performance (CPU-heavy on levels with many draw calls)
-- Editing: selection, transform, terrain sculpting, keyframes, export
+- Moon, lighthouse beacons, local water / underwater
+- Grass & flower shadows (FlowerShadow), water-sim push on grass
+- Creatures: bird flocks, crabs, fish; krill audio / particles / hit effects; butterfly carrying and lighthouses
+- Wardrobe: emote props and particles, eye glow
 
 ## ✦ Running
 
@@ -131,6 +162,14 @@ docs/                 developer docs (Chinese)
 ```
 
 Developer docs (Chinese): [Development](docs/DEVELOPMENT.md) · [Status](docs/STATUS.md) · [Architecture](docs/ARCHITECTURE.md) · [Formats](docs/FORMATS.md) · [Changelog](docs/PROGRESS.md)
+
+## ✦ Credits
+
+Grass / flower (FlowerBarn), butterfly and dark-creature logic was first ported from
+[Sky_Map_Editor_0318](https://github.com/XianXiaoWei/Sky_Map_Editor_0318) by **县小威 (XianXiaoWei)**,
+used with the author's permission, then re-checked and rewritten against the PC `Sky.exe`.
+Its license is kept at [licenses/Sky_Map_Editor_0318-LICENSE.md](licenses/Sky_Map_Editor_0318-LICENSE.md);
+ported files carry the attribution in their headers.
 
 ## ✦ Disclaimer
 

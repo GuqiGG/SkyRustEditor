@@ -57,7 +57,7 @@ Skyforge 读取你电脑上已安装的《光·遇》游戏目录，把任意一
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🗺️ 116 张地图</h3>
+      <h3>🗺️ 117 张地图</h3>
       按区域分组、可折叠，中文名直接读取游戏字符串表；中英文搜索；一键切换。
     </td>
     <td width="50%" valign="top">
@@ -75,6 +75,36 @@ Skyforge 读取你电脑上已安装的《光·遇》游戏目录，把任意一
       地形、云海、不透明 / 半透明模型、贴花、活动物件、草花等分层显示与隐藏。
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🌼 草与花（PC 版 FlowerBarn）</h3>
+      FlowerPatch 分布、每帧生长预算、距离 LOD（草 60 米 / 花 500 米）和点精灵大小都对照 PC 版 <code>Sky.exe</code>；笔刷种的草就是原生 FlowerPatch，编辑器所见即游戏所得。
+    </td>
+    <td width="50%" valign="top">
+      <h3>🦋 生物</h3>
+      蝴蝶（SpawnMotes、游走转向、官方 MoteAnim）与冥龙（沿轨道巡逻、警觉、追击、俯冲攻击、冷却、眼睛变色、地面探照光圈，官方 Mesh 材质）。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>✏️ 编辑与导出</h3>
+      放置物件、传送门、空气墙、点光源；草 / 花 / 地面笔刷；地形形状；关键帧动画；材质编辑；模型导入。可写回本机游戏（Steam / APK），带备份与安全检查。
+    </td>
+    <td width="50%" valign="top">
+      <h3>👕 光崽衣柜</h3>
+      官方 Avatar 着色器的服装查看器，原版动作栏（站姿 / 动作、1–4 级、长按），可拖动打光与天空盒。图标从本机游戏读取，不包含在本仓库里。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>⚡ 性能</h3>
+      官方 LOD 字段、逐实例视锥 / 屏幕尺寸剔除、GL 状态缓存、自适应分辨率、不限帧率。
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎬 镜头工具</h3>
+      第一人称“真实模式”行走、运镜轨道、真实子帧动态模糊、视频导出。
+    </td>
+  </tr>
 </table>
 
 ## ✦ 还没做完的
@@ -83,9 +113,10 @@ Skyforge 读取你电脑上已安装的《光·遇》游戏目录，把任意一
 
 - 部分场景受光表面偏亮（珍珠岛夜景、个别房屋）
 - 时间抗锯齿（云与物体交界有细小锯齿）
-- 月亮、灯塔信标、树叶官方着色、局部水体 / 水下
-- 性能优化（绘制调用多的地图 CPU 偏重）
-- 编辑功能：选择、移动、地形雕刻、关键帧、导出
+- 月亮、灯塔信标、局部水体 / 水下
+- 草花阴影（FlowerShadow）、水模拟对草的推开
+- 生物：鸟群、螃蟹、鱼；冥龙的音效 / 粒子 / 命中特效；蝴蝶的携带与灯塔
+- 衣柜：动作道具与粒子、眼睛发光
 
 ## ✦ 运行
 
@@ -131,6 +162,13 @@ docs/                 开发文档
 ```
 
 开发者文档：[开发说明](docs/DEVELOPMENT.md) · [当前状态](docs/STATUS.md) · [架构](docs/ARCHITECTURE.md) · [文件格式](docs/FORMATS.md) · [开发日志](docs/PROGRESS.md) · [计划](计划.md)
+
+## ✦ 致谢
+
+草与花（FlowerBarn）、蝴蝶、冥龙的逻辑最初移植自 **县小威（XianXiaoWei）** 的
+[Sky_Map_Editor_0318](https://github.com/XianXiaoWei/Sky_Map_Editor_0318)，已获作者许可；
+之后又对照 PC 版 `Sky.exe` 重新核对和改写。原项目许可见
+[licenses/Sky_Map_Editor_0318-LICENSE.md](licenses/Sky_Map_Editor_0318-LICENSE.md)，移植文件的文件头保留了署名。
 
 ## ✦ 声明
 

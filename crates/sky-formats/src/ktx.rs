@@ -9,6 +9,45 @@ pub const IDENT: [u8; 12] = [0xAB, b'K', b'T', b'X', b' ', b'1', b'1', 0xBB, b'\
 
 // GL internal formats seen in the game data.
 pub const GL_RGBA8: u32 = 0x8058;
+
+/// Encode one uncompressed 2D RGBA8 mip level in a KTX 1.1 container.
+/// Pixel row order is preserved; the importer owns UV/image orientation.
+pub fn write_rgba8(width: u32, height: u32, rgba: &[u8], srgb: bool) -> Result<Vec<u8>> {
+    let size = width.checked_mul(height).and_then(|n| n.checked_mul(4))
+        .filter(|_| width > 0 && height > 0)
+        .ok_or_else(|| Error::invalid("invalid RGBA8 texture dimensions"))?;
+    if rgba.len() != size as usize {
+        return Err(Error::invalid("RGBA8 texture byte count does not match dimensions"));
+    }
+    // Shipped Steam and current Android RGBA8 KTX files retain these Kram hints. Keep the
+    // standard GL_RGBA external format while declaring the exact Vk/Metal view.
+    let mut metadata = Vec::new();
+    for (key,value) in [
+        ("KramVulkanFormat", if srgb { "43" } else { "37" }),
+        ("KramMetalFormat", if srgb { "71" } else { "70" }),
+        ("KramChannels", "Alb.r,Alb.g,Alb.b,Alb.a"),
+        ("KramAddress", "Rep,Rep,X"),
+        ("KramFilter", "Lin,Lin,X"),
+    ] {
+        let len = key.len() + value.len() + 2;
+        metadata.extend_from_slice(&(len as u32).to_le_bytes());
+        metadata.extend_from_slice(key.as_bytes()); metadata.push(0);
+        metadata.extend_from_slice(value.as_bytes()); metadata.push(0);
+        while metadata.len() % 4 != 0 { metadata.push(0); }
+    }
+    let mut bytes = Vec::with_capacity(68 + metadata.len() + rgba.len());
+    bytes.extend_from_slice(&IDENT);
+    for word in [0x04030201, 0x1401, 1, 0x1908,
+        if srgb { GL_SRGB8_ALPHA8 } else { GL_RGBA8 }, 0x1908,
+        width, height, 0, 0, 1, 1, metadata.len() as u32]
+    {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&metadata);
+    bytes.extend_from_slice(&size.to_le_bytes());
+    bytes.extend_from_slice(rgba);
+    Ok(bytes)
+}
 pub const GL_SRGB8_ALPHA8: u32 = 0x8C43;
 pub const GL_COMPRESSED_RGBA_BPTC_UNORM: u32 = 0x8E8C;
 pub const GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: u32 = 0x8E8D;
@@ -124,5 +163,38 @@ impl Ktx {
             GL_COMPRESSED_RGBA_S3TC_DXT5 => "BC3",
             _ => "unknown",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rgba8_writer_roundtrips_header_and_pixels() {
+        for srgb in [false, true] {
+            let pixels = [1,2,3,4, 5,6,7,8];
+            let bytes = write_rgba8(2,1,&pixels,srgb).unwrap();
+            let ktx = Ktx::parse(&bytes).unwrap();
+            assert_eq!(ktx.header.width,2);
+            assert_eq!(ktx.header.height,1);
+            assert_eq!(ktx.header.gl_type,0x1401);
+            assert_eq!(ktx.header.gl_format,0x1908);
+            assert_eq!(ktx.header.gl_base_internal_format,0x1908);
+            assert!(!ktx.is_compressed());
+            assert_eq!(ktx.is_srgb(),srgb);
+            assert_eq!(ktx.levels.len(),1);
+            let level = &ktx.levels[0];
+            assert_eq!(&bytes[level.offset..level.offset+level.len], &pixels);
+            let metadata_len = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+            assert_eq!(metadata_len,148);
+            assert_eq!(bytes.len(),76+metadata_len);
+            assert!(bytes[64..64+metadata_len].windows(16).any(|w|w==b"KramVulkanFormat"));
+        }
+    }
+    #[test]
+    fn rgba8_writer_rejects_empty_overflow_and_wrong_size() {
+        assert!(write_rgba8(0,1,&[],false).is_err());
+        assert!(write_rgba8(u32::MAX,2,&[],false).is_err());
+        assert!(write_rgba8(1,1,&[0;3],false).is_err());
     }
 }

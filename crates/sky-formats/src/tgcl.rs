@@ -63,6 +63,10 @@ pub struct Tgcl {
 
 impl Tgcl {
     pub fn parse(data: &[u8]) -> Result<Tgcl> {
+        Self::parse_with_legacy_recovery(data, false)
+    }
+
+    pub fn parse_with_legacy_recovery(data: &[u8], legacy: bool) -> Result<Tgcl> {
         if data.len() < 0x2c || &data[..4] != b"TGCL" {
             return Err(Error::bad_magic("TGCL", String::from_utf8_lossy(&data[..data.len().min(4)])));
         }
@@ -73,12 +77,10 @@ impl Tgcl {
         }
         let (n_types, n_fields, n_objects, _n_refs) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
         let (types_off, fields_off, strings_off, data_off) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+        let strings = data.get(strings_off as usize..data_off as usize).ok_or_else(|| Error::truncated("TGCL string pool"))?;
         let str_at = |off: u32| -> Result<String> {
-            let p = strings_off as usize + off as usize;
-            if p >= data.len() {
-                return Err(Error::truncated("TGCL string pool"));
-            }
-            Ok(sky_core::reader::cstr(&data[p..]))
+            let s = strings.get(off as usize..).filter(|s| s.contains(&0)).ok_or_else(|| Error::truncated("TGCL string pool"))?;
+            Ok(sky_core::reader::cstr(s))
         };
         let mut raw_fields = Vec::with_capacity(n_fields as usize);
         let mut fr = Reader::at(data, fields_off as usize);
@@ -92,13 +94,19 @@ impl Tgcl {
                 3 => FieldKind::StructArray(extra),
                 k => return Err(Error::unsupported(format!("TGCL field kind {k}"))),
             };
-            raw_fields.push(FieldDef { name: str_at(name)?, kind });
+            let name = match str_at(name) {
+                // The iOS WorldEmpty build has a damaged field name, but its wire kind and size survive.
+                Err(_) if legacy => String::new(),
+                name => name?,
+            };
+            raw_fields.push(FieldDef { name, kind });
         }
         let mut types = Vec::with_capacity(n_types as usize);
         let mut tr = Reader::at(data, types_off as usize);
         for _ in 0..n_types {
             let (name, first, count) = (tr.u32()?, tr.u32()? as usize, tr.u32()? as usize);
-            let fields = raw_fields.get(first..first + count).ok_or_else(|| Error::invalid("TGCL type field range"))?.to_vec();
+            let end = first.checked_add(count).ok_or_else(|| Error::invalid("TGCL type field range"))?;
+            let fields = raw_fields.get(first..end).ok_or_else(|| Error::invalid("TGCL type field range"))?.to_vec();
             types.push(TypeDef { name: str_at(name)?, fields });
         }
         let mut r = Reader::at(data, data_off as usize);

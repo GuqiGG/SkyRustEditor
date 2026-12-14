@@ -12,6 +12,10 @@
 | [FORMATS.md](FORMATS.md) | 游戏文件格式（.mesh / .level.bin / BstBaked.meshes / .ktx …） |
 | [PROGRESS.md](PROGRESS.md) | 开发日志（最新在上），每一步的细节、逆向地址、验证方法 |
 
+## 开发记录
+
+每完成一个实现或排查步骤，同步在 [PROGRESS.md](PROGRESS.md) 或对应专题文档记下改动、探索结论、验证结果和待确认项。
+
 ## 铁律（摘要，全文见 计划.md）
 
 1. 游戏画面的着色**只用官方 `.spv` 机器翻译**，不手写、不手改近似着色器。
@@ -38,6 +42,8 @@ bash scripts/build_exe.sh
 ```
 
 输出 `dist/SkyEditor.exe`。如果 exe 正开着，先关掉或另存为别的名字。
+
+Windows 加固发布使用 `scripts/build_hardened.ps1`。它需要 Rust、wasm-bindgen、Node.js 24 和 npm，在临时目录使用 BLA 3.5.1 的 `maximum` 档处理 WASM 和 Windows EXE。脚本检查 WASM 的原有导入、导出和模块可编译性，候选产物位于 `target/release-hardened/SkyEditor.exe`。通过桌面启动和固定机位回归后，再将候选产物复制到 `dist/SkyEditor.exe`。需要 Authenticode 签名时，应在 BLA 处理完成后签名。
 
 调试参数：`?level=<关卡>`、`?cam=x,y,z,yaw,pitch`、`?ae=0`（关自动曝光）、`?probe=1`、`?fogdbg=N`（着色器中间量探针）、`?om=`。
 
