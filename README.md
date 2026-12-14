@@ -92,7 +92,7 @@ Skyforge reads the Sky: Children of the Light installation on your machine and r
     </td>
     <td width="50%" valign="top">
       <h3>👕 Wardrobe</h3>
-      Sky Kid outfit viewer with official Avatar shaders, the original action bar (stances / emotes, tiers 1–4, long press), adjustable light and skybox. Icons are read from your local install and are not in this repository.
+      Sky Kid outfit viewer with official Avatar shaders, the original action bar (stances / emotes, tiers 1–4, long press), adjustable light and skybox. Action-bar icons are decoded from your local install; outfit thumbnails (official art) are not included in this repository or its releases.
     </td>
   </tr>
   <tr>
