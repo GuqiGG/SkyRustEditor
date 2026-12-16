@@ -92,6 +92,8 @@ pub struct App {
     /// Dark creatures with their body / eye instance indices, and last frame's spotlights.
     pub krill: Vec<(sky_render::dark_creature::DarkCreature, Option<usize>, Option<usize>)>,
     pub krill_lights: Vec<sky_render::light_tiles::EditorLight>,
+    /// Seamless portals the player / camera was inside last frame (edge trigger).
+    pub seamless_inside: std::collections::HashSet<u32>,
     /// Grass blades and flowers (official GrassBlade / Flower programs).
     /// Plant nodes the current FlowerBarn was built from; `None` forces a rebuild.
     pub vegetation_key: Option<Vec<[f32; 10]>>,
@@ -208,6 +210,7 @@ pub fn start() -> Result<(), String> {
         motes: None,
         krill: Vec::new(),
         krill_lights: Vec::new(),
+        seamless_inside: std::collections::HashSet::new(),
         vegetation_key: None,
         vegetation: None,
         bloom: None,

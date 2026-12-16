@@ -1018,6 +1018,8 @@ pub(super) fn bake_for_platform(assets: &Path, level: &Path, original: &[u8], re
             continue;
         }
         if node.kind == PropKind::Ground && node.terrain_chunk.is_some() { continue; }
+        // Exported as an event chain by animations::append_seamless.
+        if node.kind == PropKind::SeamlessPortal { continue; }
         let placement = (|| -> Result<_> {
             let plant = |value: &Result<(u32, Vec<Value>)>| value.as_ref().map(|(ty, values)| (*ty, vec![values.clone()], None, Vec::new())).map_err(|e| e.to_string().into());
             let key = match node.kind {
@@ -1142,6 +1144,7 @@ pub(super) fn bake_for_platform(assets: &Path, level: &Path, original: &[u8], re
     out[40..44].copy_from_slice(&size.to_le_bytes());
     if Tgcl::parse(&out)?.objects.len() != count as usize { return Err("placement round-trip count mismatch".into()); }
     super::animations::append(&assets, &level, &mut out, &edits, &node_objects)?;
+    super::animations::append_seamless(&assets, &mut out, &edits)?;
     let patched_resources = if registrations.is_empty() { None } else {
         let mut result = resources.to_vec();
         for registration in registrations {

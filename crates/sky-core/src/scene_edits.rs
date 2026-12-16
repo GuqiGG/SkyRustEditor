@@ -35,6 +35,8 @@ const V6: u32 = 6;
 const V7: u32 = 7;
 const V8: u32 = 8;
 const V9: u32 = 9;
+/// Seamless in-level portals (`PropKind::SeamlessPortal`, `PropNode::link`).
+const V10: u32 = 10;
 pub const MAX_POINT_LIGHTS: usize = 64;
 
 pub const MAX_ANIMATION_KEYS: usize = 256;
@@ -105,6 +107,9 @@ pub enum PropKind {
     Ground,
     Grass,
     Flower,
+    /// In-level portal that relocates the player relative to its linked partner
+    /// (exported as OnRegion → AvatarSetPos with relMarker), keeping offset, facing and speed.
+    SeamlessPortal,
 }
 
 /// An instance of a terrain chunk in the current level's baked geometry.
@@ -182,6 +187,9 @@ pub struct PropNode {
     pub destination_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_node_id: Option<u32>,
+    /// Partner of a seamless portal (another SeamlessPortal node in this scene).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,6 +244,7 @@ impl PropNode {
             terrain_chunk: None,
             destination_dir: None,
             destination_node_id: None,
+            link: None,
         }
     }
 
@@ -250,11 +259,13 @@ impl PropNode {
             && self.terrain_chunk.is_none()
             && self.destination_dir.is_none()
             && self.destination_node_id.is_none()
+            && self.link.is_none()
     }
 
     fn has_valid_data(&self) -> bool {
         self.light.as_ref().is_none_or(|light| self.kind == PropKind::Light && light.is_valid())
-            && (!matches!(self.kind, PropKind::Barrier | PropKind::Light) || self.asset_key.is_none())
+            && (!matches!(self.kind, PropKind::Barrier | PropKind::Light | PropKind::SeamlessPortal) || self.asset_key.is_none())
+            && self.link.is_none_or(|id| self.kind == PropKind::SeamlessPortal && id != 0 && id != self.id)
             && bounded_vector(self.position)
             && bounded_vector(self.rotation)
             && self.scale.into_iter().all(|v| (0.001..=1_000.0).contains(&v))
@@ -464,7 +475,8 @@ impl SceneEdits {
     }
 
     fn is_valid(&self) -> bool {
-        matches!(self.version, V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8 | V9)
+        matches!(self.version, V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8 | V9 | V10)
+            && (self.version >= V10 || self.nodes.iter().all(|n| n.kind != PropKind::SeamlessPortal && n.link.is_none()))
             && (self.version >= V9 || self.nodes.iter().all(|n| !matches!(n.kind, PropKind::Barrier | PropKind::Light) && n.light.is_none()))
             && self.nodes.iter().filter(|n| n.kind == PropKind::Light).count() <= MAX_POINT_LIGHTS
             && (self.version >= V8 || (self.terrain_stamps.iter().all(|s| s.smooth == 0.0) && self.clay_stamps.iter().all(|s| s.shape == ClayShape::Round)))
@@ -671,6 +683,7 @@ impl SceneEdits {
         self.next_id = id.checked_add(1)?;
         node.id = id;
         if matches!(node.kind, PropKind::Barrier | PropKind::Light) { self.version = self.version.max(V9); }
+        if node.kind == PropKind::SeamlessPortal { self.version = self.version.max(V10); }
         if !node.is_v1_block() {
             self.version = self.version.max(V2);
         }
@@ -703,6 +716,7 @@ impl SceneEdits {
             return None;
         }
         if matches!(node.kind, PropKind::Barrier | PropKind::Light) { self.version = self.version.max(V9); }
+        if node.kind == PropKind::SeamlessPortal { self.version = self.version.max(V10); }
         if !node.is_v1_block() {
             self.version = self.version.max(V2);
         }

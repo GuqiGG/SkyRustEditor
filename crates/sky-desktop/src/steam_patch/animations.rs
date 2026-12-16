@@ -398,3 +398,98 @@ pub(super) fn append(assets: &Path, _level: &Path, bytes: &mut Vec<u8>, scene: &
     *bytes = result;
     Ok(added)
 }
+
+const SEAMLESS_TYPES: [&str; 4] = ["Marker", "Clump", "OnRegion", "AvatarSetPos"];
+
+fn flag(def: &TypeDef, values: &mut [Value], name: &str, on: bool) -> Result<()> {
+    put_value(def, values, name, Value::Pod(vec![u8::from(on)]))
+}
+
+/// Seamless in-level portals: for every linked direction append
+/// entry Marker, exit Marker, Clump(entry), Clump(AvatarSetPos), OnRegion and AvatarSetPos.
+/// OnRegion (autoStart, onEnter, local avatar) enables the AvatarSetPos on the entry
+/// edge; AvatarSetPos with relMarker moves the avatar by exit · entry⁻¹ and keeps
+/// its momentum (killMomentum 0) and air state (onGround 0).
+pub(super) fn append_seamless(assets: &Path, bytes: &mut Vec<u8>, scene: &SceneEdits) -> Result<usize> {
+    let hops = sky_core::seamless::hops(scene.nodes());
+    let unpaired = scene.nodes().iter().filter(|n| n.kind == PropKind::SeamlessPortal).count() - hops.len();
+    if unpaired > 0 { bail!("有 {unpaired} 个无缝传送门没有配对，请成对放置后再应用；本次未写入游戏文件"); }
+    if hops.is_empty() { return Ok(0); }
+    if word(bytes, 40)? as usize != bytes.len() { bail!("TGCL size mismatch before seamless portal export"); }
+    let current = Tgcl::parse(bytes).context("cannot parse TGCL before seamless portal export")?;
+    let template_path = assets.join(TEMPLATE_LEVEL);
+    let template = Tgcl::parse(&fs::read(&template_path).with_context(|| format!("missing seamless portal templates: {}", template_path.display()))?)?;
+    let mut indices = HashMap::new();
+    let mut templates = HashMap::new();
+    for name in SEAMLESS_TYPES {
+        let ci = current.type_index(name).ok_or_else(|| anyhow!("当前地图没有原生 {name} 结构，无缝传送门无法写入此地图"))?;
+        let ti = template.type_index(name).ok_or_else(|| anyhow!("模板缺少 {name}"))?;
+        if !same_schema(&current.types[ci as usize], &template.types[ti as usize]) {
+            bail!("当前地图的 {name} 字段布局与已核对模板不同，拒绝写入");
+        }
+        indices.insert(name, ci);
+        templates.insert(name, template_object(&template, name)?);
+    }
+    let types = &current.types;
+    let mut names: HashSet<_> = current.objects.iter().map(|o| o.name.clone()).collect();
+    let mut guids: HashSet<u32> = (0..current.objects.len() as u32).filter_map(|i| current.view(i)?.u32("bstGuid")).collect();
+    let mut out = Vec::new();
+    let mut next = current.objects.len();
+    let marker = |values: &mut Vec<Value>, pos: glam::Vec3, quat: glam::Quat, size: glam::Vec3| -> Result<()> {
+        let def = &types[indices["Marker"] as usize];
+        flag(def, values, "enabled", true)?;
+        put_value(def, values, "pos", pod([pos.x, pos.y, pos.z, 0.0]))?;
+        put_value(def, values, "quat", pod(quat.to_array()))?;
+        put_value(def, values, "scale", pod([size.x, size.y, size.z, 0.0]))
+    };
+    for (k, hop) in hops.iter().enumerate() {
+        let base = u32::try_from(next)?;
+        let (entry, exit, markers, events, region, setpos) = (base, base + 1, base + 2, base + 3, base + 4, base + 5);
+        let name = |names: &mut HashSet<String>, kind: &str| {
+            let mut n = format!("SkyRustSeamless_{}_{}_{kind}", hop.from, hop.to);
+            while !names.insert(n.clone()) { n.push('_'); }
+            n
+        };
+        let mut v = defaults(types, indices["Marker"], &template.types, templates["Marker"])?;
+        marker(&mut v, hop.entry_pos, hop.rotation, hop.size)?;
+        write_object(types, indices["Marker"], &name(&mut names, "Entry"), &v, &mut out)?;
+        let mut v = defaults(types, indices["Marker"], &template.types, templates["Marker"])?;
+        marker(&mut v, hop.exit_pos, hop.rotation, hop.size)?;
+        write_object(types, indices["Marker"], &name(&mut names, "Exit"), &v, &mut out)?;
+        for (target, kind) in [(entry, "Region"), (setpos, "Events")] {
+            let mut v = defaults(types, indices["Clump"], &template.types, templates["Clump"])?;
+            put_value(&types[indices["Clump"] as usize], &mut v, "data", Value::Refs(vec![target]))?;
+            write_object(types, indices["Clump"], &name(&mut names, kind), &v, &mut out)?;
+        }
+        let def = &types[indices["OnRegion"] as usize];
+        let mut v = defaults(types, indices["OnRegion"], &template.types, templates["OnRegion"])?;
+        for (field, on) in [("autoStart", true), ("onEnter", true), ("useLocal", true), ("useRemote", false), ("fireEveryFrame", false),
+            ("fireOnce", false), ("toggleEnabled", false), ("requireAllRegions", false), ("requireAllAvatars", false),
+            ("requireMinimum", false), ("useCameraPos", false), ("triggerableByLeader", false), ("ignoreHeldItems", false)] {
+            flag(def, &mut v, field, on)?;
+        }
+        put_value(def, &mut v, "markers", Value::Ref(markers))?;
+        put_value(def, &mut v, "events", Value::Ref(events))?;
+        write_object(types, indices["OnRegion"], &name(&mut names, "OnRegion"), &v, &mut out)?;
+        let def = &types[indices["AvatarSetPos"] as usize];
+        let mut v = defaults(types, indices["AvatarSetPos"], &template.types, templates["AvatarSetPos"])?;
+        for (field, on) in [("autoStart", false), ("randomGroundInMarker", false), ("setLevelStartPosition", false),
+            ("onGround", false), ("breakHandHold", false), ("killMomentum", false)] {
+            flag(def, &mut v, field, on)?;
+        }
+        put_value(def, &mut v, "marker", Value::Ref(exit))?;
+        put_value(def, &mut v, "relMarker", Value::Ref(entry))?;
+        let mut guid = 4_100_000_000u32.checked_add(u32::try_from(k)?).ok_or_else(|| anyhow!("GUID overflow"))?;
+        while !guids.insert(guid) { guid = guid.checked_add(1).ok_or_else(|| anyhow!("no free GUID"))?; }
+        put_value(def, &mut v, "bstGuid", Value::Pod(guid.to_le_bytes().to_vec()))?;
+        write_object(types, indices["AvatarSetPos"], &name(&mut names, "SetPos"), &v, &mut out)?;
+        next += 6;
+    }
+    let added = next - current.objects.len();
+    bytes.extend_from_slice(&out);
+    put_word(bytes, 16, u32::try_from(next)?)?;
+    let size = u32::try_from(bytes.len())?;
+    put_word(bytes, 40, size)?;
+    update_ref_count(bytes)?;
+    Ok(added)
+}

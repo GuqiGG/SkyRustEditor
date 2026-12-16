@@ -721,6 +721,23 @@ pub fn start_loop() {
                 if editing_view && (walking || a.cam.update(dt) || a.cam.looking) {
                     by_id("viewport-hint").class_list().add_1("gone").ok();
                 }
+                // Seamless portals: entering a trigger box shifts player and camera by the
+                // portal's displacement in the same frame (game: OnRegion → AvatarSetPos relMarker).
+                let mut walk_pose = walk_pose;
+                if editing_view && !capture && !timeline && !a.placement.editing() {
+                    let hops = sky_core::seamless::hops(a.placement.nodes());
+                    let probe = a.walker.as_ref().filter(|_| walking).map_or(a.cam.cam.position, |w| w.feet + glam::Vec3::Y * 0.5);
+                    let inside: std::collections::HashSet<u32> = hops.iter().filter(|h| h.contains(probe)).map(|h| h.from).collect();
+                    if let Some(hop) = hops.iter().find(|h| inside.contains(&h.from) && !a.seamless_inside.contains(&h.from)) {
+                        let delta = hop.delta();
+                        if let Some(w) = a.walker.as_mut() { w.feet += delta; }
+                        a.cam.cam.position += delta;
+                        if let Some(pose) = walk_pose.as_mut() { pose.position += delta; }
+                        a.seamless_inside = hops.iter().filter(|h| h.contains(probe + delta)).map(|h| h.from).collect();
+                    } else {
+                        a.seamless_inside = inside;
+                    }
+                }
                 let after = a.walker.as_ref().map_or(a.cam.cam.position, |walker| walker.feet);
                 let can_cross = a.auto_travel && editing_view && direct_motion && !capture && !timeline && !a.placement.editing();
                 edit_travel = if can_cross && walking && a.payload.is_some() {
@@ -1011,7 +1028,7 @@ pub fn start_loop() {
                             if let Some(primitives) = edit_primitives {
                                 // Air walls and light markers are editor-only helpers.
                                 let shown: Vec<_> = placement.primitives().iter().copied()
-                                    .filter(|i| placing || !matches!(i.kind, sky_render::edit_primitives::PrimitiveKind::Barrier | sky_render::edit_primitives::PrimitiveKind::Light))
+                                    .filter(|i| placing || !matches!(i.kind, sky_render::edit_primitives::PrimitiveKind::Barrier | sky_render::edit_primitives::PrimitiveKind::Light | sky_render::edit_primitives::PrimitiveKind::SeamlessPortal))
                                     .collect();
                                 let stats = primitives.draw(&gl, _c, &shown);
                                 block_stats.0 += stats.0;

@@ -23,9 +23,11 @@ pub enum PrimitiveKind {
     Barrier,
     /// Editor-only marker of a placed point light.
     Light,
+    /// Seamless in-level portal: centred trigger box and its walk-through direction (+Z).
+    SeamlessPortal,
 }
 
-const KINDS: [PrimitiveKind; 9] = [
+const KINDS: [PrimitiveKind; 10] = [
     PrimitiveKind::Block,
     PrimitiveKind::Cloud,
     PrimitiveKind::Ground,
@@ -35,6 +37,7 @@ const KINDS: [PrimitiveKind; 9] = [
     PrimitiveKind::Checkpoint,
     PrimitiveKind::Barrier,
     PrimitiveKind::Light,
+    PrimitiveKind::SeamlessPortal,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -264,6 +267,7 @@ impl Mesh {
             PrimitiveKind::Portal => self.portal(),
             PrimitiveKind::Checkpoint => self.checkpoint(),
             PrimitiveKind::Barrier => self.barrier(),
+            PrimitiveKind::SeamlessPortal => self.seamless(),
             PrimitiveKind::Light => self.ellipsoid(Vec3::ZERO, Vec3::splat(0.18), [1.0, 0.86, 0.35]),
         }
     }
@@ -345,6 +349,30 @@ impl Mesh {
                 self.cuboid(a, b, color);
             }
         }
+    }
+
+    /// Centred unit box outline plus a floor arrow along +Z (the entry direction).
+    fn seamless(&mut self) {
+        let (lo, hi) = (Vec3::splat(-0.5), Vec3::splat(0.5));
+        let t = 0.025;
+        let color = [0.25, 0.85, 1.0];
+        for axis in 0..3 {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            for corner in 0..4 {
+                let (mut a, mut b) = (lo, hi);
+                let pick = |bit: bool, i: usize| if bit { hi[i] - t } else { lo[i] };
+                a[u] = pick(corner & 1 != 0, u);
+                a[v] = pick(corner & 2 != 0, v);
+                b[u] = a[u] + t;
+                b[v] = a[v] + t;
+                self.cuboid(a, b, color);
+            }
+        }
+        let y = -0.49;
+        let arrow = [0.35, 1.0, 0.85];
+        self.tri(vec3(-0.18, y, -0.9), vec3(0.18, y, -0.9), vec3(0.18, y, 0.6), arrow);
+        self.tri(vec3(-0.18, y, -0.9), vec3(0.18, y, 0.6), vec3(-0.18, y, 0.6), arrow);
+        self.tri(vec3(-0.38, y, 0.6), vec3(0.38, y, 0.6), vec3(0.0, y, 1.6), arrow);
     }
 
     fn cuboid(&mut self, lo: Vec3, hi: Vec3, color: Color) {

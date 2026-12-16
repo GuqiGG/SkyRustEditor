@@ -153,3 +153,53 @@ fn installed_fixture_disables_independent_original_driver_in_memory() {
     let changes = animated.iter().zip(&output).filter(|(a, b)| a != b).count();
     assert_eq!(changes, 1);
 }
+
+#[test]
+fn seamless_portal_pair_exports_region_and_relative_setpos_chain() {
+    let Some(assets) = fixture_assets() else { eprintln!("installed fixture unavailable; set SKY_STEAM_ASSETS to run"); return };
+    let original = fs::read(assets.join(TEMPLATE_LEVEL)).unwrap();
+    let before = Tgcl::parse(&original).unwrap();
+    let mut scene = SceneEdits::new("fixture".into(), "initial/data/levels/candlespace".into());
+    let mut a = sky_core::scene_edits::PropNode::new(PropKind::SeamlessPortal, [10.0, 20.0, 30.0]);
+    a.scale = [3.0, 4.0, 0.5];
+    a.rotation = [0.0, 0.7, 0.0];
+    let a = scene.add_node(a).unwrap();
+    let mut b = sky_core::scene_edits::PropNode::new(PropKind::SeamlessPortal, [80.0, 25.0, -40.0]);
+    b.scale = [3.0, 4.0, 0.5];
+    let b = scene.add_node(b).unwrap();
+    scene.mutate_node(a, |n| n.link = Some(b)).unwrap();
+    scene.mutate_node(b, |n| n.link = Some(a)).unwrap();
+
+    let mut bytes = original.clone();
+    assert_eq!(append_seamless(&assets, &mut bytes, &scene).unwrap(), 12);
+    let after = Tgcl::parse(&bytes).unwrap();
+    assert_eq!(after.objects.len(), before.objects.len() + 12);
+    // The original file is kept as an exact prefix apart from the header counts.
+    assert_eq!(&bytes[44..original.len()], &original[44..]);
+    let first = before.objects.len() as u32;
+    for hop in 0..2u32 {
+        let base = first + hop * 6;
+        let region = after.view(base + 4).unwrap();
+        assert_eq!(region.type_name(), "OnRegion");
+        assert_eq!((region.bool("autoStart"), region.bool("onEnter"), region.bool("useLocal")), (Some(true), Some(true), Some(true)));
+        assert_eq!(region.reference("markers"), Some(base + 2));
+        assert_eq!(region.reference("events"), Some(base + 3));
+        let setpos = after.view(base + 5).unwrap();
+        assert_eq!(setpos.type_name(), "AvatarSetPos");
+        assert_eq!(setpos.reference("relMarker"), Some(base));
+        assert_eq!(setpos.reference("marker"), Some(base + 1));
+        assert_eq!((setpos.bool("killMomentum"), setpos.bool("onGround"), setpos.bool("autoStart")), (Some(false), Some(false), Some(false)));
+        let entry = after.view(base).unwrap();
+        let exit = after.view(base + 1).unwrap();
+        assert_eq!(entry.type_name(), "Marker");
+        // Same orientation and size at both ends: the hop is a pure translation.
+        assert_eq!(entry.floats::<4>("quat"), exit.floats::<4>("quat"));
+        assert_eq!(entry.floats::<4>("scale"), exit.floats::<4>("scale"));
+    }
+    // Unpaired portals are refused instead of half-written.
+    let mut lone = SceneEdits::new("fixture".into(), "initial/data/levels/candlespace".into());
+    lone.add_node(sky_core::scene_edits::PropNode::new(PropKind::SeamlessPortal, [0.0; 3])).unwrap();
+    let mut untouched = original.clone();
+    assert!(append_seamless(&assets, &mut untouched, &lone).is_err());
+    assert_eq!(untouched, original);
+}

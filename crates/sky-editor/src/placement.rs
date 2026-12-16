@@ -136,6 +136,7 @@ fn primitive_kind(kind: PropKind) -> Option<PrimitiveKind> {
         PropKind::Asset => return None,
         PropKind::Barrier => PrimitiveKind::Barrier,
         PropKind::Light => PrimitiveKind::Light,
+        PropKind::SeamlessPortal => PrimitiveKind::SeamlessPortal,
     })
 }
 
@@ -371,11 +372,27 @@ fn workspace_click(a: &mut App, ray: Vec3, client_x: f32, client_y: f32) -> bool
             };
             let Some(mut next) = a.placement.edits.clone() else { return true };
             let Some(id) = next.add_node(node) else { set_text("edit-status", "无法添加节点，已达上限或数据无效"); return true };
+            if kind == PropKind::SeamlessPortal { pair_seamless(&mut next, id); }
             if apply(a, next, true) { selection::select_targets(a, vec![selection::Target::Node(id)]); }
         }
         Tool::Brush | Tool::Erase => {}
     }
     true
+}
+
+/// Link a new seamless portal to the latest unpaired one; it takes that portal's rotation and size.
+fn pair_seamless(next: &mut SceneEdits, id: u32) {
+    let partner = next.nodes().iter().rev()
+        .find(|n| n.kind == PropKind::SeamlessPortal && n.id != id && n.link.is_none())
+        .map(|n| (n.id, n.rotation, n.scale));
+    match partner {
+        Some((other, rotation, scale)) => {
+            next.mutate_node(other, |n| n.link = Some(id));
+            next.mutate_node(id, |n| { n.link = Some(other); n.rotation = rotation; n.scale = scale; });
+            set_text("edit-status", &format!("无缝传送门 #{other} ↔ #{id} 已配对：按放置 #{other} 时的镜头朝向穿过它会从 #{id} 出来，反向穿过 #{id} 回到 #{other}"));
+        }
+        None => set_text("edit-status", &format!("已放置无缝传送门 #{id}，再放一个作为出口即可自动配对")),
+    }
 }
 
 fn brush_kind(kind: PropKind) -> bool {
@@ -394,6 +411,8 @@ fn place_node(a: &App, ray: Vec3, kind: PropKind, key: Option<String>) -> Option
     node.asset_key = key;
     if kind == PropKind::Portal { node.rotation[1] = a.cam.cam.yaw; }
     if kind == PropKind::Barrier { node.rotation[1] = a.cam.cam.yaw; node.scale = [4.0, 3.0, 0.25]; }
+    // Seamless portal: a 3 × 4 m doorway, 0.5 m deep trigger box, centred at half height.
+    if kind == PropKind::SeamlessPortal { node.rotation[1] = a.cam.cam.yaw; node.scale = [3.0, 4.0, 0.5]; node.position[1] += 2.0; }
     if kind == PropKind::Light { node.position[1] += 1.5; }
     Some(node)
 }
@@ -1036,6 +1055,7 @@ const DOCUMENT_LIMIT: usize = 2 * 1024 * 1024;
 const BUILTINS: &[(&str, &str, &str, PropKind)] = &[
     ("block", "方块", "basic", PropKind::Block),
     ("portal", "可通行传送门", "portals", PropKind::Portal),
+    ("seamless", "无缝传送门", "portals", PropKind::SeamlessPortal),
     ("checkpoint", "存档点", "basic", PropKind::Checkpoint),
     ("barrier", "空气墙", "basic", PropKind::Barrier),
     ("light", "点光源", "basic", PropKind::Light),

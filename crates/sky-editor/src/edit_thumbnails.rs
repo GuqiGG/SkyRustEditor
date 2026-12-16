@@ -131,6 +131,7 @@ pub fn builtin(key: &str, img: &HtmlImageElement) {
         "grass" => PrimitiveKind::Grass,
         "flower" => PrimitiveKind::Flower,
         "portal" => PrimitiveKind::Portal,
+        "seamless" => PrimitiveKind::SeamlessPortal,
         "checkpoint" => PrimitiveKind::Checkpoint,
         "barrier" => PrimitiveKind::Barrier,
         "light" => PrimitiveKind::Light,
